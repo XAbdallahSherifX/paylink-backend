@@ -1,0 +1,96 @@
+sequenceDiagram
+    autonumber
+    actor Customer
+    participant API as PaymentsController
+    participant PS as PaymentsService<br/>(PaymentProcessing)
+    participant Fees as FeesService<br/>(IFeeStrategy)
+    participant Fraud as FraudChecksService<br/>(IFraudRuleHandler)
+    participant Wallet as WalletsService<br/>(AccountsWallet)
+    participant DB as Database<br/>(Payment, LedgerEntry, AuditLog)
+    participant Factory as BillerAdapterFactory
+    participant Adapter as IBillerAdapter<br/>(ElectroCoAdapter / AquaCoAdapter / TopUpNetAdapter)
+    participant Biller as External Biller<br/>(mock server)
+    participant Listener as PaymentEventsListener
+    participant Notif as NotificationsService<br/>(Notifications)
+
+    Customer->>API: POST /payments (CreatePaymentDto)<br/>Idempotency-Key header
+    API->>PS: pay(userId, dto)
+
+    Note over API,Notif: Idempotency check
+    PS->>DB: PaymentRepository.findByIdempotencyKey(key)
+    alt key already used
+        alt same requestPayloadHash
+            PS-->>API: original Payment result (no new charge)
+            API-->>Customer: 200 original result
+        else different payload
+            PS-->>API: IdempotencyConflict
+            API-->>Customer: 409 Conflict
+        end
+    else new key
+        Note over API,Notif: Fee snapshot and Payment creation
+        PS->>Fees: calculateServiceFee(biller, billAmount, at)
+        Fees-->>PS: serviceFee and totalAmount (fee snapshot)
+        PS->>DB: INSERT Payment (Initiated)<br/>UNIQUE(customerId, idempotencyKey)
+
+        Note over API,Notif: Fraud checks
+        PS->>Fraud: validatePayment(user, billAmount)
+        Note right of Fraud: Chain: BlockedAccountRule, SingleLimitRule,<br/>DailyLimitRule (completed + in-flight),<br/>VelocityRule (5 per 60s)
+        Fraud->>DB: read User block status, daily total, recent attempts
+        Fraud-->>PS: pass or fail(reason)
+
+        alt a rule fails
+            PS->>DB: Initiated → Rejected (+ AuditLog)
+            PS-->>API: Rejected(reason)
+            API-->>Customer: 422 reason
+        else all rules pass
+            Note over API,Notif: Atomic hold (one DB transaction)
+            PS->>Wallet: placeHold(walletId, totalAmount, paymentId)
+            Wallet->>DB: WalletRepository.findForUpdate(walletId)<br/>LedgerEntryRepository.computeBalances(walletId)
+            alt availableBalance < totalAmount
+                Wallet-->>PS: InsufficientFunds
+                PS->>DB: Initiated → Rejected (+ AuditLog)
+                PS-->>API: Rejected(insufficient balance)
+                API-->>Customer: 422 insufficient balance
+            else enough funds
+                Wallet->>DB: LedgerEntryRepository.append(Hold) + AuditLog<br/>Initiated → FundsHeld
+                Wallet-->>PS: held (commit)
+
+                Note over API,Notif: Call the biller
+                PS->>Factory: resolveAdapter(billerId)
+                Factory-->>PS: adapter (IBillerAdapter)
+                PS->>DB: FundsHeld → SentToBiller
+                PS->>Adapter: pay(payment)
+                Adapter->>Biller: native request (REST / SOAP / async REST)<br/>timeout = 10 s
+                Note right of Adapter: Adapter hides protocol, field names,<br/>error codes, and (v2) piasters + signing
+
+                alt biller confirms within timeout
+                    Biller-->>Adapter: paid
+                    Adapter-->>PS: BillerResultDto (Confirmed)
+                    PS->>Wallet: finalizeCharge(walletId, billAmount, serviceFee, paymentId)
+                    Wallet->>DB: append Debit, Fee, Commission if agent, + AuditLog<br/>SentToBiller → Completed
+                    PS-)Listener: handlePaymentCompleted(payment) (after commit)
+                    PS-->>API: Completed
+                    API-->>Customer: 200 receipt
+                else biller refuses
+                    Biller-->>Adapter: refused (errorCode)
+                    Adapter-->>PS: BillerResultDto (Refused, customerMessage)
+                    PS->>DB: SentToBiller → Failed
+                    Note over PS,Listener: Continues in diagram "Refund a failed payment"<br/>(Failed → Refunded, hold released)
+                    PS-->>API: Failed(customerMessage)
+                    API-->>Customer: 200 failed + reason
+                else no answer within 10 s
+                    Adapter-->>PS: BillerResultDto (Timeout)
+                    PS->>DB: SentToBiller → Unknown<br/>(hold stays, NO refund)
+                    PS->>PS: schedule RequeryPaymentCommand.execute(payment)<br/>(1, 5, 15 min)
+                    PS-->>API: Unknown
+                    API-->>Customer: 202 being processed
+                end
+            end
+        end
+    end
+
+    Note over API,Notif: Asynchronous notification (does not affect payment result)
+    Listener->>Notif: sendPaymentReceipt(payment)
+    Notif->>Customer: SMS + push<br/>(retry 3x, then mark Undelivered)
+
+    Note over PS,DB: TopUpNetAdapter: "accepted" keeps Payment in SentToBiller,<br/>final result arrives later via BillerCallbacksController.<br/>Crash after FundsHeld: outbox worker re-dispatches idempotently.

@@ -1,0 +1,188 @@
+erDiagram
+    USER ||--o| WALLET : "owns (strong)"
+    USER ||--o{ PAYMENT : "initiates (strong)"
+    USER ||--o{ AUDIT_LOG : "triggers (strong)"
+    USER ||--o{ NOTIFICATION : "receives (strong)"
+
+    WALLET ||--o{ LEDGER_ENTRY : "records (strong)"
+    WALLET ||--o{ WALLET_TOPUP : "funded_by (strong)"
+    WALLET_TOPUP ||--o{ LEDGER_ENTRY : "generates (strong)"
+
+    BILLER ||--o| BILLER_ADAPTER : "integrated_via (weak)"
+    BILLER ||--|{ BILLER_SERVICE : "offers (weak)"
+    BILLER ||--o{ PROMOTION : "featured_in (strong)"
+    BILLER ||--o{ SETTLEMENT_FILE : "submits (strong)"
+
+    BILLER_SERVICE ||--o{ PAYMENT : "billed_for (strong)"
+
+    PAYMENT ||--o{ LEDGER_ENTRY : "generates (strong)"
+    PAYMENT ||--o{ NOTIFICATION : "triggers (strong)"
+    PAYMENT ||--o| REFUND_REQUEST : "disputed_via (weak)"
+    PAYMENT ||--o{ PAYMENT_ATTEMPT : "executed_via (weak)"
+
+    SETTLEMENT_FILE ||--|{ RECONCILIATION_ITEM : "contains (weak)"
+    PAYMENT ||--o| RECONCILIATION_ITEM : "matched_with (strong)"
+
+    USER {
+        uuid user_id PK
+        string full_name
+        string phone_number UK
+        string email UK
+        string password_hash
+        string role "Customer | Agent | Support | Admin"
+        string verification_level "Basic | Verified"
+        boolean is_blocked
+        timestamp blocked_until "Nullable: +10m velocity or Support duration"
+        timestamp created_at
+    }
+
+    WALLET {
+        uuid wallet_id PK
+        uuid user_id FK,UK
+        string currency "EGP"
+        decimal available_balance
+        decimal held_balance
+        timestamp updated_at
+    }
+
+    LEDGER_ENTRY {
+        uuid entry_id PK
+        uuid wallet_id FK
+        uuid trigger_id "ID of triggering PAYMENT or WALLET_TOPUP"
+        string entry_type "TopUp | Hold | Release | Debit | Fee | Commission | Refund"
+        decimal amount "Exact decimal, signed"
+        string reference_code
+        timestamp created_at
+    }
+
+    WALLET_TOPUP {
+        uuid topup_id PK
+        uuid wallet_id FK
+        string source_type "SimulatedCard | AgentCash"
+        decimal amount
+        string status "Completed | Failed"
+        string external_reference
+        timestamp created_at
+    }
+
+    BILLER {
+        uuid biller_id PK
+        string name "ElectroCo | AquaCo | TopUpNet | NetCo"
+        string category "Electricity | Water | Mobile | Internet"
+        boolean is_active
+        timestamp created_at
+    }
+
+    BILLER_ADAPTER {
+        uuid adapter_id PK
+        uuid biller_id FK,UK
+        string adapter_type "REST_JSON | SOAP_XML | ASYNC_REST | BATCH_CSV"
+        string endpoint_url
+        boolean is_active
+        timestamp updated_at
+    }
+
+    BILLER_SERVICE {
+        uuid service_id PK
+        uuid biller_id FK
+        string service_name
+        json required_fields_schema "e.g., meter_number, phone_number"
+        boolean is_active
+    }
+
+    PROMOTION {
+        uuid promotion_id PK
+        uuid biller_id FK
+        string name
+        timestamp start_at
+        timestamp end_at
+        boolean is_active
+    }
+
+    PAYMENT {
+        uuid payment_id PK
+        string idempotency_key UK
+        string payment_reference UK
+        uuid customer_id FK
+        uuid agent_id FK "Nullable"
+        uuid service_id FK
+        string customer_identifier "Meter or phone number"
+        decimal bill_amount
+        decimal service_fee
+        decimal total_amount
+        decimal agent_commission
+        string status "Initiated | FundsHeld | SentToBiller | Completed | Failed | Unknown | Refunded | Rejected"
+        string failure_reason
+        int retry_count
+        timestamp next_retry_at
+        int version "Optimistic locking / deduplication"
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    PAYMENT_ATTEMPT {
+        uuid attempt_id PK
+        uuid payment_id FK
+        int attempt_number
+        string request_payload_hash
+        string biller_transaction_id
+        string outcome "Accepted | Confirmed | Refused | Timeout"
+        string error_code
+        timestamp attempted_at
+    }
+
+    REFUND_REQUEST {
+        uuid refund_request_id PK
+        uuid payment_id FK,UK
+        uuid requested_by_user_id FK
+        uuid reviewed_by_support_id FK "Nullable"
+        string reason
+        string status "Pending | Approved | Rejected"
+        timestamp created_at
+        timestamp resolved_at
+    }
+
+    NOTIFICATION {
+        uuid notification_id PK
+        uuid user_id FK
+        uuid payment_id FK "Nullable"
+        string channel "SMS | Email | Push"
+        string recipient_address
+        string message_body
+        string status "Pending | Sent | Undelivered"
+        int retry_count "Max 3"
+        timestamp created_at
+    }
+
+    SETTLEMENT_FILE {
+        uuid file_id PK
+        uuid biller_id FK
+        date settlement_date
+        string file_name
+        string status "Uploaded | Reconciled"
+        timestamp processed_at
+    }
+
+    RECONCILIATION_ITEM {
+        uuid recon_item_id PK
+        uuid file_id FK
+        uuid payment_id FK "Nullable if missing in PayLink"
+        string biller_reference
+        decimal biller_amount
+        decimal paylink_amount
+        string discrepancy_type "Matched | MissingInPayLink | MissingInBiller | StatusMismatch | AmountMismatch"
+        boolean is_resolved
+    }
+
+    AUDIT_LOG {
+        uuid audit_id PK
+        uuid actor_id FK "Nullable for System actions"
+        string actor_role
+        string action_type "MoneyMovement | AccountBlock | RefundApproval"
+        string target_entity
+        uuid target_id
+        string reason
+        json old_value
+        json new_value
+        timestamp created_at
+    }

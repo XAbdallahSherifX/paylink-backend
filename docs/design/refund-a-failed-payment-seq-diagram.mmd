@@ -1,0 +1,52 @@
+sequenceDiagram
+    autonumber
+    participant Trigger as Failure Trigger<br/>(IBillerAdapter / RequeryPaymentCommand /<br/>BillerCallbacksController / ReconciliationService)
+    participant PS as PaymentsService<br/>(PaymentProcessing)
+    participant State as PaymentStateMachine
+    participant Wallet as WalletsService<br/>(AccountsWallet)
+    participant DB as Database<br/>(Payment, LedgerEntry, AuditLog)
+    participant Listener as PaymentEventsListener
+    participant Notif as NotificationsService<br/>(Notifications)
+    actor Customer
+
+    Note over Trigger: Triggers that prove the biller did NOT take the payment:<br/>1. Explicit refusal on the live call (SentToBiller)<br/>2. Explicit refusal on RequeryPaymentCommand (Unknown)<br/>3. Signed TopUpNet callback "failed" via BillerCallbacksController<br/>4. Complete SettlementFile lacks the payment (Unknown)<br/>NOT triggers: timeout, "pending", live "no record yet"
+
+    Trigger->>PS: handleFailedOutcome(paymentId, customerMessage, errorCode)
+
+    Note over Trigger,Customer: Serialize and validate the transition
+    PS->>DB: BEGIN, SELECT Payment FOR UPDATE
+    PS->>State: transition(payment, Failed)
+    alt status is SentToBiller or Unknown
+        State-->>PS: allowed (→ Failed)
+        PS->>DB: status → Failed<br/>log PaymentAttempt + errorCode (Support only)
+
+        Note over Trigger,Customer: Release the hold
+        PS->>Wallet: releaseHold(walletId, totalAmount, paymentId)
+        Wallet->>DB: WalletRepository.findForUpdate(walletId)
+        Wallet->>DB: LedgerEntryRepository.append(Release: available +total, held -total)<br/>+ AuditLog (who, when, why)
+        Wallet-->>PS: released
+
+        PS->>State: transition(payment, Refunded)
+        State-->>PS: allowed (Failed → Refunded)
+        PS->>DB: status → Refunded, COMMIT
+        PS->>PS: cancel remaining RequeryPaymentCommand retries (if payment was Unknown)
+
+        PS-)Listener: handlePaymentFailed(payment) (after commit)
+        PS-->>Trigger: Refunded
+
+        Note over Trigger,Customer: Asynchronous notification
+        Listener->>Notif: sendPaymentReceipt(payment)
+        Notif->>Customer: SMS + push with customerMessage<br/>(retry 3x, then mark Undelivered)
+
+    else status is Completed or Refunded (late or duplicate event)
+        State-->>PS: IllegalTransition
+        PS->>DB: ROLLBACK, log event, no LedgerEntry
+        PS->>PS: flag conflicting outcome for Support review
+        PS-->>Trigger: ignored
+    else any other status (FundsHeld, Initiated)
+        State-->>PS: IllegalTransition
+        PS->>DB: ROLLBACK, log rejected attempt
+        PS-->>Trigger: rejected
+    end
+
+    Note over PS,DB: Hold release and status change commit in ONE transaction.<br/>Two conflicting outcomes at once: the row lock lets only the first win,<br/>so a Payment is never both charged and refunded.
