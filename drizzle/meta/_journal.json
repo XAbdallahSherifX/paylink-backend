@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796675520169,
+      "tag": "0000_volatile_zarda",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796675531785,
+      "tag": "0001_append_only_triggers",
+      "breakpoints": true
+    }
+  ]
+}

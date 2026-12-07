@@ -9,7 +9,7 @@ RUN npm run build
 
 FROM node:26-alpine AS runner
 WORKDIR /app
-ENV NODE_ENV=production
+ENV NODE_ENV=development
 
 COPY package*.json ./
 RUN npm ci --omit=dev
