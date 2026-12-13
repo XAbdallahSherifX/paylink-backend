@@ -6,7 +6,7 @@
 services:
   mock-billers:
     build:
-      context: ..
+      context: .
       dockerfile: mock-billers/Dockerfile
     container_name: paylink-mock-billers
     ports:
