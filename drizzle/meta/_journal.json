@@ -15,6 +15,13 @@
       "when": 1796675531785,
       "tag": "0001_append_only_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797433577730,
+      "tag": "0002_platform_fee_account_and_email_ci_unique",
+      "breakpoints": true
     }
   ]
 }

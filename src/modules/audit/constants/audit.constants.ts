@@ -81,6 +81,8 @@ export const AUDIT_TARGET_ENTITIES = {
   Wallet: 'wallet',
   WalletTopUp: 'wallet_topup',
   LedgerEntry: 'ledger_entry',
+  PlatformAccount: 'platform_account',
+  PlatformLedgerEntry: 'platform_ledger_entry',
   Payment: 'payment',
   RefundRequest: 'refund_request',
   Biller: 'biller',

@@ -41,6 +41,11 @@ export class WalletRepository {
    * Must be called inside an active database transaction (`tx`).
    */
   async findForUpdate(walletId: string, tx: DrizzleTx): Promise<Wallet | null> {
+    if (!tx) {
+      throw new Error(
+        'WalletRepository.findForUpdate requires an active database transaction',
+      );
+    }
     const rows = await tx
       .select()
       .from(wallets)

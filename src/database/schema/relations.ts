@@ -1,6 +1,8 @@
 import { relations } from 'drizzle-orm';
 import {
   ledgerEntries,
+  platformAccounts,
+  platformLedgerEntries,
   users,
   wallets,
   walletTopups,
@@ -52,6 +54,23 @@ export const walletTopupsRelations = relations(walletTopups, ({ one }) => ({
     references: [wallets.walletId],
   }),
 }));
+
+export const platformAccountsRelations = relations(
+  platformAccounts,
+  ({ many }) => ({
+    ledgerEntries: many(platformLedgerEntries),
+  }),
+);
+
+export const platformLedgerEntriesRelations = relations(
+  platformLedgerEntries,
+  ({ one }) => ({
+    account: one(platformAccounts, {
+      fields: [platformLedgerEntries.accountId],
+      references: [platformAccounts.accountId],
+    }),
+  }),
+);
 
 export const billersRelations = relations(billers, ({ one, many }) => ({
   adapter: one(billerAdapters),

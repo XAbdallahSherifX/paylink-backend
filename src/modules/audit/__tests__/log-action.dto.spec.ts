@@ -237,6 +237,35 @@ describe('Audit logAction Zod Input Schema & Types', () => {
         expect(auditTargetEntitySchema.safeParse(entity).success).toBe(true);
       }
 
+      expect(AUDIT_TARGET_ENTITIES.PlatformAccount).toBe('platform_account');
+      expect(AUDIT_TARGET_ENTITIES.PlatformLedgerEntry).toBe(
+        'platform_ledger_entry',
+      );
+
+      const systemPlatformParsed = logActionInputSchema.safeParse({
+        actorRole: AUDIT_ACTOR_ROLES.System,
+        actorId: null,
+        actionType: AUDIT_ACTION_TYPES.MoneyMovement,
+        targetEntity: AUDIT_TARGET_ENTITIES.PlatformAccount,
+        targetId: VALID_TARGET_UUID,
+        reason: 'Credit PayLink fee income',
+        oldValue: null,
+        newValue: { accountCode: 'FEE_INCOME', amount: '2.50' },
+      });
+      expect(systemPlatformParsed.success).toBe(true);
+
+      const humanPlatformEntryParsed = logActionInputSchema.safeParse({
+        actorRole: Role.Customer,
+        actorId: VALID_ACTOR_UUID,
+        actionType: AUDIT_ACTION_TYPES.MoneyMovement,
+        targetEntity: AUDIT_TARGET_ENTITIES.PlatformLedgerEntry,
+        targetId: VALID_TARGET_UUID,
+        reason: 'Customer payment fee settlement',
+        oldValue: null,
+        newValue: { amount: '2.50' },
+      });
+      expect(humanPlatformEntryParsed.success).toBe(true);
+
       for (const custom of [
         'wallet',
         'biller_service',
