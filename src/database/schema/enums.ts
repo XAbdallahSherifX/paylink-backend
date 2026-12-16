@@ -26,6 +26,19 @@ export const ledgerEntryTypeEnum = pgEnum('ledger_entry_type', [
 ]);
 export type LedgerEntryType = (typeof ledgerEntryTypeEnum.enumValues)[number];
 
+export const platformAccountCodeEnum = pgEnum('platform_account_code', [
+  'FEE_INCOME',
+]);
+export type PlatformAccountCode =
+  (typeof platformAccountCodeEnum.enumValues)[number];
+
+export const platformLedgerEntryTypeEnum = pgEnum(
+  'platform_ledger_entry_type',
+  ['FeeIncome', 'FeeReversal'],
+);
+export type PlatformLedgerEntryType =
+  (typeof platformLedgerEntryTypeEnum.enumValues)[number];
+
 export const walletTopupSourceEnum = pgEnum('wallet_topup_source', [
   'SimulatedCard',
   'AgentCash',

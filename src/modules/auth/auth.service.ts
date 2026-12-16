@@ -8,6 +8,7 @@ import type {
   VerificationLevel,
 } from '../../database/schema/index.js';
 import { UserRepository } from '../accounts-wallet/repositories/user.repository.js';
+import { getEffectiveAccountBlockState } from '../accounts-wallet/utils/account-block.util.js';
 import { isEgyptianMobileIdentifier, type LoginDto } from './dto/login.dto.js';
 
 export const INVALID_CREDENTIALS_MESSAGE = 'Invalid credentials';
@@ -38,7 +39,12 @@ export interface LoginResult {
   user: UserProfile;
 }
 
-export function toUserProfile(user: User): UserProfile {
+export function toUserProfile(
+  user: User,
+  now: Date = new Date(),
+): UserProfile {
+  const effectiveBlock = getEffectiveAccountBlockState(user, now);
+
   return {
     userId: user.userId,
     fullName: user.fullName,
@@ -46,8 +52,8 @@ export function toUserProfile(user: User): UserProfile {
     phoneNumber: user.phoneNumber,
     role: user.role,
     verificationLevel: user.verificationLevel,
-    isBlocked: user.isBlocked,
-    blockedUntil: user.blockedUntil ?? null,
+    isBlocked: effectiveBlock.isBlocked,
+    blockedUntil: effectiveBlock.blockedUntil,
     createdAt: user.createdAt,
   };
 }
@@ -59,7 +65,7 @@ export class AuthService {
     private readonly tokenService: TokenService,
   ) {}
 
-  async login(dto: LoginDto): Promise<LoginResult> {
+  async login(dto: LoginDto, now: Date = new Date()): Promise<LoginResult> {
     const normalizedIdentifier = dto.identifier.trim();
     const user = isEgyptianMobileIdentifier(normalizedIdentifier)
       ? await this.userRepository.findByPhoneNumber(normalizedIdentifier)
@@ -90,17 +96,20 @@ export class AuthService {
       accessToken: issued.accessToken,
       tokenType: 'Bearer',
       expiresIn: issued.expiresIn,
-      user: toUserProfile(user),
+      user: toUserProfile(user, now),
     };
   }
 
-  async getProfile(userId: string): Promise<UserProfile> {
+  async getProfile(
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<UserProfile> {
     const user = await this.userRepository.findById(userId);
     if (!user) {
       throw new UnauthorizedException('User account not found');
     }
 
-    return toUserProfile(user);
+    return toUserProfile(user, now);
   }
 
   private async verifyPassword(

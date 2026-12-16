@@ -5,6 +5,7 @@ import type { DrizzleDb, DrizzleTx } from './db.types.js';
 import type { Payment } from './schema/index.js';
 import { AccountsWalletModule } from '../modules/accounts-wallet/accounts-wallet.module.js';
 import { LedgerEntryRepository } from '../modules/accounts-wallet/repositories/ledger-entry.repository.js';
+import { PlatformLedgerRepository } from '../modules/accounts-wallet/repositories/platform-ledger.repository.js';
 import { UserRepository } from '../modules/accounts-wallet/repositories/user.repository.js';
 import { WalletTopUpRepository } from '../modules/accounts-wallet/repositories/wallet-topup.repository.js';
 import { WalletRepository } from '../modules/accounts-wallet/repositories/wallet.repository.js';
@@ -28,7 +29,7 @@ import { ReconciliationItemRepository } from '../modules/reconciliation/reposito
 import { SettlementFileRepository } from '../modules/reconciliation/repositories/settlement-file.repository.js';
 
 describe('Drizzle Repositories', () => {
-  it('resolves all 15 repositories via Nest DI with getDrizzleToken()', async () => {
+  it('resolves all 16 repositories via Nest DI with getDrizzleToken()', async () => {
     const mockDb = {} as unknown as DrizzleDb;
 
     const moduleRef = await Test.createTestingModule({
@@ -56,6 +57,7 @@ describe('Drizzle Repositories', () => {
       moduleRef.get(WalletRepository),
       moduleRef.get(LedgerEntryRepository),
       moduleRef.get(WalletTopUpRepository),
+      moduleRef.get(PlatformLedgerRepository),
       moduleRef.get(BillerRepository),
       moduleRef.get(BillerServiceRepository),
       moduleRef.get(PromotionRepository),
@@ -69,7 +71,7 @@ describe('Drizzle Repositories', () => {
       moduleRef.get(AuditLogRepository),
     ];
 
-    expect(repositories).toHaveLength(15);
+    expect(repositories).toHaveLength(16);
     for (const repo of repositories) {
       expect(repo).toBeDefined();
     }
@@ -131,11 +133,13 @@ describe('Drizzle Repositories', () => {
     expect(forFn).toHaveBeenCalledWith('update');
   });
 
-  it('LedgerEntryRepository and AuditLogRepository are append-only (no update/delete methods)', () => {
+  it('LedgerEntryRepository, PlatformLedgerRepository, and AuditLogRepository are append-only (no update/delete methods)', () => {
     const ledgerProto = LedgerEntryRepository.prototype as unknown as Record<
       string,
       unknown
     >;
+    const platformProto =
+      PlatformLedgerRepository.prototype as unknown as Record<string, unknown>;
     const auditProto = AuditLogRepository.prototype as unknown as Record<
       string,
       unknown
@@ -144,6 +148,11 @@ describe('Drizzle Repositories', () => {
     expect(typeof ledgerProto.append).toBe('function');
     expect(ledgerProto.update).toBeUndefined();
     expect(ledgerProto.delete).toBeUndefined();
+
+    expect(typeof platformProto.append).toBe('function');
+    expect(platformProto.update).toBeUndefined();
+    expect(platformProto.delete).toBeUndefined();
+    expect(platformProto.save).toBeUndefined();
 
     expect(typeof auditProto.append).toBe('function');
     expect(auditProto.update).toBeUndefined();

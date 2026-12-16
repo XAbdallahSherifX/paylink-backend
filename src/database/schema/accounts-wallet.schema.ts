@@ -7,33 +7,40 @@ import {
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
 import {
   ledgerEntryTypeEnum,
+  platformAccountCodeEnum,
+  platformLedgerEntryTypeEnum,
   userRoleEnum,
   verificationLevelEnum,
   walletTopupSourceEnum,
   walletTopupStatusEnum,
 } from './enums.js';
 
-export const users = pgTable('users', {
-  userId: uuid('user_id').defaultRandom().primaryKey(),
-  fullName: varchar('full_name', { length: 255 }).notNull(),
-  phoneNumber: varchar('phone_number', { length: 32 }).notNull().unique(),
-  email: varchar('email', { length: 255 }).notNull().unique(),
-  passwordHash: text('password_hash').notNull(),
-  role: userRoleEnum('role').notNull().default('Customer'),
-  verificationLevel: verificationLevelEnum('verification_level')
-    .notNull()
-    .default('Basic'),
-  isBlocked: boolean('is_blocked').notNull().default(false),
-  blockedUntil: timestamp('blocked_until', { withTimezone: true }),
-  createdAt: timestamp('created_at', { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const users = pgTable(
+  'users',
+  {
+    userId: uuid('user_id').defaultRandom().primaryKey(),
+    fullName: varchar('full_name', { length: 255 }).notNull(),
+    phoneNumber: varchar('phone_number', { length: 32 }).notNull().unique(),
+    email: varchar('email', { length: 255 }).notNull().unique(),
+    passwordHash: text('password_hash').notNull(),
+    role: userRoleEnum('role').notNull().default('Customer'),
+    verificationLevel: verificationLevelEnum('verification_level')
+      .notNull()
+      .default('Basic'),
+    isBlocked: boolean('is_blocked').notNull().default(false),
+    blockedUntil: timestamp('blocked_until', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [uniqueIndex('users_email_lower_uidx').on(sql`lower(${t.email})`)],
+);
 
 export const wallets = pgTable(
   'wallets',
@@ -105,6 +112,48 @@ export const walletTopups = pgTable(
   ],
 );
 
+export const platformAccounts = pgTable('platform_accounts', {
+  accountId: uuid('account_id').defaultRandom().primaryKey(),
+  accountCode: platformAccountCodeEnum('account_code').notNull().unique(),
+  currency: varchar('currency', { length: 3 }).notNull().default('EGP'),
+  createdAt: timestamp('created_at', { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+export const platformLedgerEntries = pgTable(
+  'platform_ledger_entries',
+  {
+    entryId: uuid('entry_id').defaultRandom().primaryKey(),
+    accountId: uuid('account_id')
+      .notNull()
+      .references(() => platformAccounts.accountId, { onDelete: 'restrict' }),
+    triggerId: uuid('trigger_id').notNull(),
+    entryType: platformLedgerEntryTypeEnum('entry_type').notNull(),
+    amount: numeric('amount', { precision: 19, scale: 2 }).notNull(),
+    referenceCode: varchar('reference_code', { length: 128 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    check(
+      'platform_ledger_entries_amount_sign_check',
+      sql`(${t.entryType} = 'FeeIncome' AND ${t.amount} > 0) OR (${t.entryType} = 'FeeReversal' AND ${t.amount} < 0)`,
+    ),
+    uniqueIndex('platform_ledger_entries_account_trigger_type_uidx').on(
+      t.accountId,
+      t.triggerId,
+      t.entryType,
+    ),
+    index('platform_ledger_entries_account_created_idx').on(
+      t.accountId,
+      t.createdAt,
+    ),
+    index('platform_ledger_entries_trigger_idx').on(t.triggerId),
+  ],
+);
+
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
 
@@ -116,3 +165,9 @@ export type NewLedgerEntry = typeof ledgerEntries.$inferInsert;
 
 export type WalletTopUp = typeof walletTopups.$inferSelect;
 export type NewWalletTopUp = typeof walletTopups.$inferInsert;
+
+export type PlatformAccount = typeof platformAccounts.$inferSelect;
+export type NewPlatformAccount = typeof platformAccounts.$inferInsert;
+
+export type PlatformLedgerEntry = typeof platformLedgerEntries.$inferSelect;
+export type NewPlatformLedgerEntry = typeof platformLedgerEntries.$inferInsert;

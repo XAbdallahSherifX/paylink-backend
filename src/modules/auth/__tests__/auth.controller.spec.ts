@@ -430,28 +430,59 @@ describe('AuthController', () => {
       mockUserRepository.findByEmail.mockResolvedValueOnce(loginUser);
       mockUserRepository.findById.mockResolvedValueOnce(freshDbUser);
 
-      const loginRes = await request(app.getHttpServer())
-        .post('/auth/login')
-        .send({ identifier: loginUser.email, password })
-        .expect(200);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date('2026-12-16T01:55:00.000Z'));
 
-      const meRes = await request(app.getHttpServer())
-        .get('/auth/me')
-        .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
-        .expect(200);
+        const loginRes = await request(app.getHttpServer())
+          .post('/auth/login')
+          .send({ identifier: loginUser.email, password })
+          .expect(200);
 
-      expect(meRes.body).toEqual({
-        userId: freshDbUser.userId,
-        fullName: freshDbUser.fullName,
-        email: freshDbUser.email,
-        phoneNumber: freshDbUser.phoneNumber,
-        role: freshDbUser.role,
-        verificationLevel: 'Verified',
-        isBlocked: true,
-        blockedUntil: blockedUntil.toISOString(),
-        createdAt: freshDbUser.createdAt.toISOString(),
-      });
-      expect(meRes.body.passwordHash).toBeUndefined();
+        const meRes = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
+          .expect(200);
+
+        expect(meRes.body).toEqual({
+          userId: freshDbUser.userId,
+          fullName: freshDbUser.fullName,
+          email: freshDbUser.email,
+          phoneNumber: freshDbUser.phoneNumber,
+          role: freshDbUser.role,
+          verificationLevel: 'Verified',
+          isBlocked: true,
+          blockedUntil: blockedUntil.toISOString(),
+          createdAt: freshDbUser.createdAt.toISOString(),
+        });
+        expect(meRes.body.passwordHash).toBeUndefined();
+
+        // Active velocity block with raw isBlocked=false returns isBlocked=true
+        const activeVelocityRawFalse = makeUser({
+          ...loginUser,
+          isBlocked: false,
+          blockedUntil,
+        });
+        mockUserRepository.findById.mockResolvedValueOnce(activeVelocityRawFalse);
+        const activeVelRes = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
+          .expect(200);
+        expect(activeVelRes.body.isBlocked).toBe(true);
+        expect(activeVelRes.body.blockedUntil).toBe(blockedUntil.toISOString());
+
+        // Expired velocity block with raw isBlocked=true normalizes to active (isBlocked=false, blockedUntil=null)
+        vi.setSystemTime(new Date('2026-12-16T02:05:00.000Z'));
+        mockUserRepository.findById.mockResolvedValueOnce(freshDbUser);
+        const expiredVelRes = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
+          .expect(200);
+        expect(expiredVelRes.body.isBlocked).toBe(false);
+        expect(expiredVelRes.body.blockedUntil).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('GET /auth/me returns 401 Unauthorized when the authenticated user no longer exists in DB', async () => {

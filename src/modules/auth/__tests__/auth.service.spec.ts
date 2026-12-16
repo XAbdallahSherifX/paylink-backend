@@ -170,20 +170,27 @@ describe('AuthService.login', () => {
     it('still authenticates blocked accounts so read-only balance/history access remains possible', async () => {
       const { authService, userRepository, tokenService } = createDeps();
       const password = 'BlockedUserPass!123';
+      const fixedNow = new Date('2026-12-16T01:55:00.000Z');
+      const blockedUntil = new Date('2026-12-16T02:00:00.000Z');
       const user = makeUser({
         isBlocked: true,
-        blockedUntil: new Date('2026-12-16T02:00:00.000Z'),
+        blockedUntil,
         passwordHash: await argon2.hash(password),
       });
       userRepository.findByEmail.mockResolvedValue(user);
 
-      const result = await authService.login({
-        identifier: user.email,
-        password,
-      });
+      const result = await authService.login(
+        {
+          identifier: user.email,
+          password,
+        },
+        fixedNow,
+      );
 
       expect(tokenService.issue).toHaveBeenCalledTimes(1);
       expect(result.accessToken).toBe('signed.jwt.token');
+      expect(result.user.isBlocked).toBe(true);
+      expect(result.user.blockedUntil).toEqual(blockedUntil);
     });
 
     it('throws generic 401 Unauthorized without user enumeration across unknown email, unknown mobile, and wrong password', async () => {
@@ -412,6 +419,7 @@ describe('AuthService.login', () => {
 
     it('returns sanitized UserProfile for an existing user while stripping passwordHash and extra fields', async () => {
       const { authService, userRepository } = createDeps();
+      const fixedNow = new Date('2026-12-16T02:55:00.000Z');
       const blockedUntil = new Date('2026-12-16T03:00:00.000Z');
       const user = makeUser({
         verificationLevel: 'Verified',
@@ -423,7 +431,7 @@ describe('AuthService.login', () => {
         extraSecret: 'must-not-leak',
       } as unknown as User);
 
-      const profile = await authService.getProfile(user.userId);
+      const profile = await authService.getProfile(user.userId, fixedNow);
 
       expect(userRepository.findById).toHaveBeenCalledTimes(1);
       expect(userRepository.findById).toHaveBeenCalledWith(user.userId);
@@ -440,6 +448,75 @@ describe('AuthService.login', () => {
       });
       expect('passwordHash' in profile).toBe(false);
       expect('extraSecret' in profile).toBe(false);
+    });
+
+    it('normalizes effective block status in toUserProfile, getProfile, and login across all block states without mutating DB', async () => {
+      const { authService, userRepository } = createDeps();
+      const fixedNow = new Date('2026-12-16T12:00:00.000Z');
+      const future = new Date('2026-12-16T12:10:00.000Z');
+      const past = new Date('2026-12-16T11:50:00.000Z');
+
+      const manualBlocked = makeUser({ isBlocked: true, blockedUntil: null });
+      const activeVelocityRawFalse = makeUser({
+        isBlocked: false,
+        blockedUntil: future,
+      });
+      const activeVelocityRawTrue = makeUser({
+        isBlocked: true,
+        blockedUntil: future,
+      });
+      const expiredVelocityRawTrue = makeUser({
+        isBlocked: true,
+        blockedUntil: past,
+      });
+      const expiredVelocityExact = makeUser({
+        isBlocked: true,
+        blockedUntil: fixedNow,
+      });
+      const activeAccount = makeUser({ isBlocked: false, blockedUntil: null });
+
+      expect(toUserProfile(manualBlocked, fixedNow)).toMatchObject({
+        isBlocked: true,
+        blockedUntil: null,
+      });
+      expect(toUserProfile(activeVelocityRawFalse, fixedNow)).toMatchObject({
+        isBlocked: true,
+        blockedUntil: future,
+      });
+      expect(toUserProfile(activeVelocityRawTrue, fixedNow)).toMatchObject({
+        isBlocked: true,
+        blockedUntil: future,
+      });
+      expect(toUserProfile(expiredVelocityRawTrue, fixedNow)).toMatchObject({
+        isBlocked: false,
+        blockedUntil: null,
+      });
+      expect(toUserProfile(expiredVelocityExact, fixedNow)).toMatchObject({
+        isBlocked: false,
+        blockedUntil: null,
+      });
+      expect(toUserProfile(activeAccount, fixedNow)).toMatchObject({
+        isBlocked: false,
+        blockedUntil: null,
+      });
+
+      userRepository.findById.mockResolvedValueOnce(activeVelocityRawFalse);
+      await expect(
+        authService.getProfile(activeVelocityRawFalse.userId, fixedNow),
+      ).resolves.toMatchObject({
+        isBlocked: true,
+        blockedUntil: future,
+      });
+
+      userRepository.findById.mockResolvedValueOnce(expiredVelocityRawTrue);
+      await expect(
+        authService.getProfile(expiredVelocityRawTrue.userId, fixedNow),
+      ).resolves.toMatchObject({
+        isBlocked: false,
+        blockedUntil: null,
+      });
+      expect(expiredVelocityRawTrue.isBlocked).toBe(true);
+      expect(expiredVelocityRawTrue.blockedUntil).toEqual(past);
     });
 
     it('throws UnauthorizedException when the user record does not exist', async () => {

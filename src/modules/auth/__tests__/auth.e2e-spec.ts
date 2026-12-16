@@ -10,6 +10,7 @@ import {
 import { Test } from '@nestjs/testing';
 import argon2 from 'argon2';
 import request from 'supertest';
+import { vi } from 'vitest';
 import { AppModule } from '../../../app.module.js';
 import { Role } from '../../../common/enums/role.enum.js';
 import type { User } from '../../../database/schema/index.js';
@@ -352,32 +353,127 @@ describe('AuthModule HTTP & JWT (e2e)', () => {
       },
     );
 
-    it('returns 200 with block status (isBlocked & blockedUntil) for blocked user', async () => {
-      const loginRes = await request(app.getHttpServer())
-        .post('/auth/login')
-        .send({
-          identifier: 'blocked.customer@paylink.eg',
-          password: blockedPassword,
-        })
-        .expect(200);
+    it('returns 200 with normalized effective block status across manual, active velocity, expired velocity, and active states without mutating stored fields', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        // 1. Active velocity block at 02:55Z (blockedUntil is 03:00Z)
+        vi.setSystemTime(new Date('2026-12-16T02:55:00.000Z'));
 
-      const meRes = await request(app.getHttpServer())
-        .get('/auth/me')
-        .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
-        .expect(200);
+        const loginRes = await request(app.getHttpServer())
+          .post('/auth/login')
+          .send({
+            identifier: 'blocked.customer@paylink.eg',
+            password: blockedPassword,
+          })
+          .expect(200);
 
-      expect(meRes.body).toEqual({
-        userId: blockedCustomerId,
-        fullName: 'Blocked Customer',
-        email: 'blocked.customer@paylink.eg',
-        phoneNumber: '+201098765432',
-        role: Role.Customer,
-        verificationLevel: 'Verified',
-        isBlocked: true,
-        blockedUntil: blockedUntil.toISOString(),
-        createdAt: '2026-12-05T10:00:00.000Z',
-      });
-      expect(meRes.body.passwordHash).toBeUndefined();
+        const meRes = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
+          .expect(200);
+
+        expect(meRes.body).toEqual({
+          userId: blockedCustomerId,
+          fullName: 'Blocked Customer',
+          email: 'blocked.customer@paylink.eg',
+          phoneNumber: '+201098765432',
+          role: Role.Customer,
+          verificationLevel: 'Verified',
+          isBlocked: true,
+          blockedUntil: blockedUntil.toISOString(),
+          createdAt: '2026-12-05T10:00:00.000Z',
+        });
+        expect(meRes.body.passwordHash).toBeUndefined();
+
+        // 2. Active velocity block when raw DB isBlocked is false -> effective isBlocked=true
+        const rawFalseVelocityId = '00000000-0000-4000-8000-000000000107';
+        const rawFalseFuture = new Date('2026-12-16T03:05:00.000Z');
+        userStore.seed({
+          userId: rawFalseVelocityId,
+          fullName: 'Velocity Raw False',
+          email: 'velocity.raw.false@paylink.eg',
+          phoneNumber: '+201098765433',
+          passwordHash: await argon2.hash(blockedPassword),
+          role: Role.Customer,
+          verificationLevel: 'Basic',
+          isBlocked: false,
+          blockedUntil: rawFalseFuture,
+          createdAt: new Date('2026-12-05T10:00:00.000Z'),
+        });
+        const velLogin = await request(app.getHttpServer())
+          .post('/auth/login')
+          .send({
+            identifier: 'velocity.raw.false@paylink.eg',
+            password: blockedPassword,
+          })
+          .expect(200);
+        expect(velLogin.body.user.isBlocked).toBe(true);
+        expect(velLogin.body.user.blockedUntil).toBe(
+          rawFalseFuture.toISOString(),
+        );
+        const velMe = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${velLogin.body.accessToken}`)
+          .expect(200);
+        expect(velMe.body.isBlocked).toBe(true);
+        expect(velMe.body.blockedUntil).toBe(rawFalseFuture.toISOString());
+        expect((await userStore.findById(rawFalseVelocityId))?.isBlocked).toBe(
+          false,
+        );
+
+        // 3. Manual block (isBlocked=true, blockedUntil=null) -> isBlocked=true, blockedUntil=null
+        const manualBlockId = '00000000-0000-4000-8000-000000000108';
+        userStore.seed({
+          userId: manualBlockId,
+          fullName: 'Manual Blocked',
+          email: 'manual.blocked@paylink.eg',
+          phoneNumber: '+201098765434',
+          passwordHash: await argon2.hash(blockedPassword),
+          role: Role.Customer,
+          verificationLevel: 'Basic',
+          isBlocked: true,
+          blockedUntil: null,
+          createdAt: new Date('2026-12-05T10:00:00.000Z'),
+        });
+        const manualLogin = await request(app.getHttpServer())
+          .post('/auth/login')
+          .send({
+            identifier: 'manual.blocked@paylink.eg',
+            password: blockedPassword,
+          })
+          .expect(200);
+        const manualMe = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${manualLogin.body.accessToken}`)
+          .expect(200);
+        expect(manualMe.body.isBlocked).toBe(true);
+        expect(manualMe.body.blockedUntil).toBeNull();
+
+        // 4. Advance clock past blockedUntil (03:01Z) -> expired velocity block normalizes to active (isBlocked=false, blockedUntil=null) while raw record remains intact
+        vi.setSystemTime(new Date('2026-12-16T03:01:00.000Z'));
+        const expiredLogin = await request(app.getHttpServer())
+          .post('/auth/login')
+          .send({
+            identifier: 'blocked.customer@paylink.eg',
+            password: blockedPassword,
+          })
+          .expect(200);
+        expect(expiredLogin.body.user.isBlocked).toBe(false);
+        expect(expiredLogin.body.user.blockedUntil).toBeNull();
+
+        const expiredMe = await request(app.getHttpServer())
+          .get('/auth/me')
+          .set('Authorization', `Bearer ${expiredLogin.body.accessToken}`)
+          .expect(200);
+        expect(expiredMe.body.isBlocked).toBe(false);
+        expect(expiredMe.body.blockedUntil).toBeNull();
+
+        const storedAfterRead = await userStore.findById(blockedCustomerId);
+        expect(storedAfterRead?.isBlocked).toBe(true);
+        expect(storedAfterRead?.blockedUntil).toEqual(blockedUntil);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('returns 401 Unauthorized when Authorization header is missing or non-Bearer', async () => {
