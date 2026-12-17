@@ -8,16 +8,22 @@ import {
   type BillerRequeryResult,
 } from '../../dto/biller-result.dto.js';
 import { toCanonicalEgpAmount } from '../../dto/egp-money.schema.js';
-import { mapHttpStatusToCanonicalError } from '../../errors/biller-error-mapper.js';
+import {
+  mapHttpStatusToCanonicalError,
+  sanitizeRawBillerErrorCode,
+} from '../../errors/biller-error-mapper.js';
 import {
   CANONICAL_BILLER_ERROR_CODES,
   CANONICAL_ERROR_MESSAGES,
 } from '../../errors/biller-error.types.js';
-import { BillerResponseParseError } from '../../errors/biller-integration.errors.js';
+import {
+  BillerConfigurationError,
+  BillerResponseParseError,
+} from '../../errors/biller-integration.errors.js';
 import type { BillerHttpClient } from '../../http/biller-http.client.js';
 import { BaseLiveBillerAdapter } from '../base-live-biller.adapter.js';
 import {
-  DEFAULT_ELECTROCO_V1_CONFIG,
+  DEFAULT_ELECTROCO_V2_CONFIG,
   createElectroCoHmacSigner,
   egpToPiasters,
   piastersToEgp,
@@ -57,7 +63,16 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
       errorMapper: ELECTROCO_ERROR_MAPPER,
     });
 
-    this.config = params.config ?? DEFAULT_ELECTROCO_V1_CONFIG;
+    this.config = params.config ?? DEFAULT_ELECTROCO_V2_CONFIG;
+    if (
+      this.config.apiVersion === 'v2' &&
+      !this.config.signing.enabled &&
+      !params.signer
+    ) {
+      throw new BillerConfigurationError(
+        'ElectroCo API v2 requires outbound request signing to be enabled',
+      );
+    }
     this.signRequest =
       params.signer ?? createElectroCoHmacSigner(this.config.signing);
   }
@@ -93,6 +108,21 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
       response.statusCode >= 200 && response.statusCode < 300,
     );
     const rawErrorCode = this.readOptionalString(payload, resFields.errorCode);
+
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawErrorCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
 
     if (response.statusCode >= 500 || response.statusCode === 429) {
       const mapped = mapHttpStatusToCanonicalError(
@@ -228,6 +258,22 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
       resFields.transactionId,
     );
 
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference: input.paymentReference,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawErrorCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
+
     if (response.statusCode >= 500 || response.statusCode === 429) {
       const mapped = mapHttpStatusToCanonicalError(
         response.statusCode,
@@ -347,6 +393,22 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
       resFields.transactionId,
     );
 
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawErrorCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
+
     if (response.statusCode >= 500 || response.statusCode === 429) {
       const mapped = mapHttpStatusToCanonicalError(
         response.statusCode,
@@ -454,19 +516,36 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
     extraHeaders?: Record<string, string>,
   ): Record<string, string> {
     const timestamp = new Date().toISOString();
+    const signingPath = this.resolveSigningPath(path);
     const signingHeaders = this.signRequest({
       method,
-      path,
+      path: signingPath,
       body,
       timestamp,
     });
 
     return {
       accept: 'application/json',
+      'x-electroco-api-version': this.config.apiVersion,
       ...(method !== 'GET' ? { 'content-type': 'application/json' } : {}),
       ...extraHeaders,
       ...signingHeaders,
     };
+  }
+
+  private resolveSigningPath(path: string): string {
+    const trimmed = path.trim();
+    const queryIndex = trimmed.indexOf('?');
+    const rawPathPart =
+      queryIndex === -1 ? trimmed : trimmed.slice(0, queryIndex);
+    const basePathname = new URL(this.httpClient.baseUrl).pathname.replace(
+      /\/+$/,
+      '',
+    );
+    const relPathname = rawPathPart.replace(/^\/+/, '');
+    return relPathname.length > 0
+      ? `${basePathname}/${relPathname}`
+      : basePathname || '/';
   }
 
   private encodeWireAmount(egpAmount: string): string | number {

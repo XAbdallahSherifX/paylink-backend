@@ -82,6 +82,9 @@ export type ElectroCoRequestSigner = (
   input: ElectroCoSigningInput,
 ) => Record<string, string>;
 
+export const DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET =
+  'paylink-dev-electroco-v2-signing-secret';
+
 export const DEFAULT_ELECTROCO_V1_CONFIG: ElectroCoConfig = {
   apiVersion: 'v1',
   currencyUnit: 'EGP_STRING',
@@ -118,6 +121,48 @@ export const DEFAULT_ELECTROCO_V1_CONFIG: ElectroCoConfig = {
   },
   signing: {
     enabled: false,
+    headerName: 'x-electroco-signature',
+    timestampHeaderName: 'x-electroco-timestamp',
+  },
+};
+
+export const DEFAULT_ELECTROCO_V2_CONFIG: ElectroCoConfig = {
+  apiVersion: 'v2',
+  currencyUnit: 'PIASTERS_INTEGER',
+  endpoints: {
+    inquire: '/v2/meters/lookup',
+    pay: '/v2/transactions/settle',
+    requery: '/v2/transactions/{paymentReference}',
+  },
+  fieldNames: {
+    request: {
+      meterNumber: 'meter_id',
+      paymentReference: 'merchant_ref',
+      idempotencyKey: 'client_idempotency_id',
+      amount: 'amount_piasters',
+      currency: 'currency_iso',
+    },
+    response: {
+      status: 'tx_status',
+      meterNumber: 'meter_id',
+      customerName: 'subscriber_name',
+      dueAmount: 'due_amount_piasters',
+      minimumAmount: 'min_amount_piasters',
+      maximumAmount: 'max_amount_piasters',
+      allowsPartialPayment: 'partial_allowed',
+      allowsOverpayment: 'overpay_allowed',
+      dueDate: 'bill_due_date',
+      inquiryReference: 'lookup_ref',
+      transactionId: 'provider_tx_id',
+      receiptNumber: 'provider_receipt_no',
+      amount: 'settled_amount_piasters',
+      paidAt: 'settled_at',
+      errorCode: 'err_code',
+    },
+  },
+  signing: {
+    enabled: true,
+    secret: DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
     headerName: 'x-electroco-signature',
     timestampHeaderName: 'x-electroco-timestamp',
   },
@@ -220,24 +265,26 @@ export function createElectroCoHmacSigner(
 
 /**
  * Loads externalized ElectroCo configuration from environment variables with
- * safe Phase 1 (v1) defaults so all field/currency/signing upgrades remain
- * strictly isolated inside this adapter module.
+ * Phase 2 (API v2) active defaults (renamed wire fields, integer piasters,
+ * and mandatory HMAC-SHA256 request signing), while preserving explicit
+ * `ELECTROCO_API_VERSION=v1` rollback strictly inside this adapter module.
  */
 export function loadElectroCoConfig(
   env: Record<string, string | undefined> = process.env,
 ): ElectroCoConfig {
-  const rawVersion = (env.ELECTROCO_API_VERSION ?? 'v1').trim().toLowerCase();
+  const rawVersion = (env.ELECTROCO_API_VERSION ?? 'v2').trim().toLowerCase();
   if (rawVersion !== 'v1' && rawVersion !== 'v2') {
     throw new BillerConfigurationError(
       `Unsupported ELECTROCO_API_VERSION "${rawVersion}": expected "v1" or "v2"`,
     );
   }
   const apiVersion: ElectroCoApiVersion = rawVersion;
+  const baseConfig =
+    apiVersion === 'v2'
+      ? DEFAULT_ELECTROCO_V2_CONFIG
+      : DEFAULT_ELECTROCO_V1_CONFIG;
 
-  const rawCurrencyUnit = (
-    env.ELECTROCO_CURRENCY_UNIT ??
-    (apiVersion === 'v2' ? 'PIASTERS_INTEGER' : 'EGP_STRING')
-  )
+  const rawCurrencyUnit = (env.ELECTROCO_CURRENCY_UNIT ?? baseConfig.currencyUnit)
     .trim()
     .toUpperCase();
 
@@ -251,40 +298,73 @@ export function loadElectroCoConfig(
   }
   const currencyUnit: ElectroCoCurrencyUnit = rawCurrencyUnit;
 
-  const signingEnabled =
-    (env.ELECTROCO_SIGNING_ENABLED ?? 'false').trim().toLowerCase() === 'true';
-  const signingSecret = env.ELECTROCO_SIGNING_SECRET?.trim();
-
-  if (signingEnabled && !signingSecret) {
+  const rawSigningEnabled = env.ELECTROCO_SIGNING_ENABLED?.trim().toLowerCase();
+  if (
+    rawSigningEnabled !== undefined &&
+    rawSigningEnabled !== '' &&
+    rawSigningEnabled !== 'true' &&
+    rawSigningEnabled !== 'false'
+  ) {
     throw new BillerConfigurationError(
-      'ELECTROCO_SIGNING_ENABLED is true but ELECTROCO_SIGNING_SECRET is missing or blank',
+      `Unsupported ELECTROCO_SIGNING_ENABLED "${rawSigningEnabled}": expected "true" or "false"`,
     );
   }
 
+  const signingEnabled =
+    rawSigningEnabled === undefined || rawSigningEnabled === ''
+      ? baseConfig.signing.enabled
+      : rawSigningEnabled === 'true';
+
+  if (apiVersion === 'v2' && !signingEnabled) {
+    throw new BillerConfigurationError(
+      'ElectroCo API v2 requires request signing; ELECTROCO_SIGNING_ENABLED cannot be false',
+    );
+  }
+
+  let signingSecret: string | undefined;
+  if (env.ELECTROCO_SIGNING_SECRET !== undefined) {
+    const trimmedSecret = env.ELECTROCO_SIGNING_SECRET.trim();
+    if (trimmedSecret.length === 0) {
+      throw new BillerConfigurationError(
+        'ELECTROCO_SIGNING_SECRET cannot be blank',
+      );
+    }
+    signingSecret = trimmedSecret;
+  } else if (signingEnabled) {
+    if (apiVersion === 'v2') {
+      const nodeEnv = (env.NODE_ENV ?? '').trim().toLowerCase();
+      if (nodeEnv === 'production') {
+        throw new BillerConfigurationError(
+          'ELECTROCO_SIGNING_SECRET is required in production for ElectroCo API v2 request signing',
+        );
+      }
+      signingSecret = DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET;
+    } else {
+      throw new BillerConfigurationError(
+        'ELECTROCO_SIGNING_ENABLED is true but ELECTROCO_SIGNING_SECRET is missing or blank',
+      );
+    }
+  }
+
   return {
-    ...DEFAULT_ELECTROCO_V1_CONFIG,
+    ...baseConfig,
     apiVersion,
     currencyUnit,
     endpoints: {
       inquire:
-        env.ELECTROCO_ENDPOINT_INQUIRE?.trim() ||
-        DEFAULT_ELECTROCO_V1_CONFIG.endpoints.inquire,
-      pay:
-        env.ELECTROCO_ENDPOINT_PAY?.trim() ||
-        DEFAULT_ELECTROCO_V1_CONFIG.endpoints.pay,
+        env.ELECTROCO_ENDPOINT_INQUIRE?.trim() || baseConfig.endpoints.inquire,
+      pay: env.ELECTROCO_ENDPOINT_PAY?.trim() || baseConfig.endpoints.pay,
       requery:
-        env.ELECTROCO_ENDPOINT_REQUERY?.trim() ||
-        DEFAULT_ELECTROCO_V1_CONFIG.endpoints.requery,
+        env.ELECTROCO_ENDPOINT_REQUERY?.trim() || baseConfig.endpoints.requery,
     },
     signing: {
       enabled: signingEnabled,
-      secret: signingSecret,
+      ...(signingSecret !== undefined ? { secret: signingSecret } : {}),
       headerName:
-        env.ELECTROCO_SIGNING_HEADER?.trim() ||
-        DEFAULT_ELECTROCO_V1_CONFIG.signing.headerName,
+        env.ELECTROCO_SIGNING_HEADER?.trim() || baseConfig.signing.headerName,
       timestampHeaderName:
         env.ELECTROCO_SIGNING_TIMESTAMP_HEADER?.trim() ||
-        DEFAULT_ELECTROCO_V1_CONFIG.signing.timestampHeaderName,
+        baseConfig.signing.timestampHeaderName,
     },
   };
 }
