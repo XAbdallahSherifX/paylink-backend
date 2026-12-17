@@ -1,6 +1,16 @@
 import { Injectable } from '@nestjs/common';
-import type { Payment, PaymentStatus } from '../../../database/schema/index.js';
+import type {
+  Payment,
+  PaymentStatus,
+  RefundRequest,
+} from '../../../database/schema/index.js';
 import { InvalidStateTransitionError } from '../errors/payment-processing.errors.js';
+
+export interface SupportRefundApprovalTransitionContext {
+  readonly refundRequest: RefundRequest;
+  readonly reviewedBySupportId: string;
+  readonly reason: string;
+}
 
 /**
  * Terminal payment states under ordinary payment lifecycle rules (FR-11).
@@ -83,6 +93,37 @@ export class PaymentStateMachine {
     return {
       ...payment,
       status: toStatus,
+    };
+  }
+
+  /**
+   * Dedicated FR-27 Support-approved exception permitting `Completed -> Refunded`
+   * strictly within an authorized Support review transaction backed by a linked
+   * `Pending` `RefundRequest` and non-blank approval reason.
+   *
+   * Ordinary transitions (`canTransition('Completed', 'Refunded')`) remain
+   * strictly disallowed.
+   */
+  transitionCompletedToRefundedForSupportApproval(
+    payment: Payment,
+    context: SupportRefundApprovalTransitionContext,
+  ): Payment {
+    if (payment.status !== 'Completed') {
+      throw new InvalidStateTransitionError(payment.status, 'Refunded');
+    }
+
+    if (
+      context.refundRequest.paymentId !== payment.paymentId ||
+      context.refundRequest.status !== 'Pending' ||
+      context.reviewedBySupportId.trim().length === 0 ||
+      context.reason.trim().length === 0
+    ) {
+      throw new InvalidStateTransitionError(payment.status, 'Refunded');
+    }
+
+    return {
+      ...payment,
+      status: 'Refunded',
     };
   }
 }

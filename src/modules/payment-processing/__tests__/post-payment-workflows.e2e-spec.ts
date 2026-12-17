@@ -192,6 +192,7 @@ describe('Post-Payment Workflows — Cross-Cutting E2E Regression Suite (Hard Ca
   let app: INestApplication;
   let eventEmitter: EventEmitter2;
   let outcomeHandlers: OutcomeHandlersContract;
+  let signToken: (sub: string, role: Role) => string;
 
   let customerToken: string;
   let otherCustomerToken: string;
@@ -604,24 +605,23 @@ describe('Post-Payment Workflows — Cross-Cutting E2E Regression Suite (Hard Ca
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    const sign = (sub: string, role: Role) =>
+    signToken = (sub: string, role: Role) =>
       new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
       }).sign({ sub, role });
-
-    customerToken = sign(CUSTOMER_ID, Role.Customer);
-    otherCustomerToken = sign(OTHER_CUSTOMER_ID, Role.Customer);
-    agentToken = sign(AGENT_ID, Role.Agent);
-    supportToken = sign(SUPPORT_ID, Role.Support);
-    adminToken = sign(ADMIN_ID, Role.Admin);
   });
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(BASE_TIME);
+    customerToken = signToken(CUSTOMER_ID, Role.Customer);
+    otherCustomerToken = signToken(OTHER_CUSTOMER_ID, Role.Customer);
+    agentToken = signToken(AGENT_ID, Role.Agent);
+    supportToken = signToken(SUPPORT_ID, Role.Support);
+    adminToken = signToken(ADMIN_ID, Role.Admin);
     resetState();
   });
 

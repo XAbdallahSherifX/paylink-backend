@@ -95,6 +95,7 @@ function createActiveBillers(): BillerWithServices[] {
 
 describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Totals)', () => {
   let app: INestApplication;
+  let signToken: (sub: string, role: Role) => string;
   let adminToken: string;
   let customerToken: string;
   let agentToken: string;
@@ -146,24 +147,24 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    const sign = (sub: string, role: Role) =>
+    signToken = (sub: string, role: Role) =>
       new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
       }).sign({ sub, role });
-
-    adminToken = sign(randomUUID(), Role.Admin);
-    customerToken = sign(randomUUID(), Role.Customer);
-    agentToken = sign(randomUUID(), Role.Agent);
-    supportToken = sign(randomUUID(), Role.Support);
   });
 
   beforeEach(() => {
     // Fix Date only (keep real network/socket timers for Supertest)
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-23T12:00:00.000Z'));
+
+    adminToken = signToken(randomUUID(), Role.Admin);
+    customerToken = signToken(randomUUID(), Role.Customer);
+    agentToken = signToken(randomUUID(), Role.Agent);
+    supportToken = signToken(randomUUID(), Role.Support);
 
     activeBillers = createActiveBillers();
     dailyPaymentRows = [];
@@ -242,10 +243,11 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
     it('accepts current Africa/Cairo date across UTC midnight boundary and rejects next Cairo day', async () => {
       // 2026-11-23T22:30:00Z is already 2026-11-24 00:30 in Africa/Cairo (UTC+2)
       vi.setSystemTime(new Date('2026-11-23T22:30:00.000Z'));
+      const boundaryAdminToken = signToken(randomUUID(), Role.Admin);
 
       const todayRes = await request(app.getHttpServer())
         .get('/admin/reports/daily-totals?date=2026-11-24')
-        .set(bearer(adminToken))
+        .set(bearer(boundaryAdminToken))
         .expect(200);
 
       expect(todayRes.body.date).toBe('2026-11-24');
@@ -254,7 +256,7 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
       // 2026-11-25 is strictly in the future relative to Africa/Cairo (2026-11-24)
       await request(app.getHttpServer())
         .get('/admin/reports/daily-totals?date=2026-11-25')
-        .set(bearer(adminToken))
+        .set(bearer(boundaryAdminToken))
         .expect(400);
     });
   });
