@@ -60,6 +60,36 @@ export interface DispatchPaymentInput {
   readonly billerId: string;
   readonly fundingWalletId: string;
   readonly requestPayloadHash: string;
+  readonly billerName?: string;
+  readonly customerMobile?: string | null;
+  readonly customerDeviceToken?: string | null;
+  readonly customerEmail?: string | null;
+}
+
+interface PaymentEventNotificationEnrichment {
+  readonly billerName?: string;
+  readonly customerMobile?: string | null;
+  readonly customerDeviceToken?: string | null;
+  readonly customerEmail?: string | null;
+}
+
+function buildEventEnrichment(
+  input: DispatchPaymentInput,
+): PaymentEventNotificationEnrichment {
+  return {
+    ...(input.billerName !== undefined
+      ? { billerName: input.billerName }
+      : {}),
+    ...(input.customerMobile !== undefined
+      ? { customerMobile: input.customerMobile }
+      : {}),
+    ...(input.customerDeviceToken !== undefined
+      ? { customerDeviceToken: input.customerDeviceToken }
+      : {}),
+    ...(input.customerEmail !== undefined
+      ? { customerEmail: input.customerEmail }
+      : {}),
+  };
 }
 
 export interface PaymentExecutionResult {
@@ -272,6 +302,8 @@ export class PaymentExecutionService {
       input.requestPayloadHash,
     );
 
+    const enrichment = buildEventEnrichment(input);
+
     switch (billerResult.status) {
       case BILLER_RESULT_STATUS.Confirmed:
         return this.resolveConfirmed(
@@ -279,6 +311,7 @@ export class PaymentExecutionService {
           input.fundingWalletId,
           attemptRequestHash,
           billerResult,
+          enrichment,
           tx,
         );
 
@@ -297,6 +330,7 @@ export class PaymentExecutionService {
           attemptRequestHash,
           billerResult,
           resolvedAt,
+          enrichment,
           tx,
         );
 
@@ -320,6 +354,7 @@ export class PaymentExecutionService {
       BillerPaymentResult,
       { status: typeof BILLER_RESULT_STATUS.Confirmed }
     >,
+    enrichment: PaymentEventNotificationEnrichment,
     tx: Parameters<PaymentRepository['findForUpdate']>[1],
   ): Promise<TransactionResolution> {
     const completedSnapshot = this.paymentStateMachine.transition(
@@ -415,6 +450,7 @@ export class PaymentExecutionService {
           serviceFee: toMoney(updatedPayment.serviceFee),
           totalAmount: toMoney(updatedPayment.totalAmount),
           completedAt: billerResult.confirmedAt,
+          ...enrichment,
         },
       },
     };
@@ -471,6 +507,7 @@ export class PaymentExecutionService {
       { status: typeof BILLER_RESULT_STATUS.Refused }
     >,
     failedAt: Date,
+    enrichment: PaymentEventNotificationEnrichment,
     tx: Parameters<PaymentRepository['findForUpdate']>[1],
   ): Promise<TransactionResolution> {
     const failedSnapshot = this.paymentStateMachine.transition(
@@ -548,6 +585,7 @@ export class PaymentExecutionService {
           totalAmount: toMoney(updatedPayment.totalAmount),
           failureReason: billerResult.customerSafeReason,
           failedAt,
+          ...enrichment,
         },
       },
     };

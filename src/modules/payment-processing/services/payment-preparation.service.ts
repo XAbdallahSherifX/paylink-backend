@@ -75,6 +75,11 @@ export type PreparedPaymentResult =
       readonly fundingWalletId: string;
       readonly requestPayloadHash: string;
       readonly customerMobileNumber: string | null;
+      readonly notificationContact: {
+        readonly customerMobile: string | null;
+        readonly customerDeviceToken: string | null;
+        readonly customerEmail: string | null;
+      };
     };
 
 function generatePaymentReference(now: Date): string {
@@ -395,6 +400,19 @@ export class PaymentPreparationService {
         fundingWalletId: fundingWallet.walletId,
         requestPayloadHash: idempotency.requestPayloadHash,
         customerMobileNumber: validated.customerMobileNumber ?? null,
+        notificationContact:
+          user.role === Role.Agent
+            ? {
+                customerMobile: validated.customerMobileNumber ?? null,
+                customerDeviceToken: null,
+                customerEmail: null,
+              }
+            : {
+                customerMobile:
+                  validated.customerMobileNumber ?? user.phoneNumber,
+                customerDeviceToken: null,
+                customerEmail: user.email,
+              },
       };
     } catch (error) {
       if (error instanceof InsufficientFundsException) {

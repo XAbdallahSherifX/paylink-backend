@@ -109,11 +109,18 @@ export type NotificationChannel =
 
 export const notificationStatusEnum = pgEnum('notification_status', [
   'Pending',
-  'Sent',
+  'Delivered',
   'Undelivered',
 ]);
 export type NotificationStatus =
   (typeof notificationStatusEnum.enumValues)[number];
+
+export const notificationOutcomeEnum = pgEnum('notification_outcome', [
+  'Completed',
+  'Failed',
+]);
+export type NotificationOutcome =
+  (typeof notificationOutcomeEnum.enumValues)[number];
 
 export const settlementFileStatusEnum = pgEnum('settlement_file_status', [
   'Uploaded',
