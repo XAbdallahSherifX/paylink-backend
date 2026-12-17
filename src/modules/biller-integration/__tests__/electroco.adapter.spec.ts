@@ -4,9 +4,13 @@ import { Test } from '@nestjs/testing';
 import { vi } from 'vitest';
 import type { DrizzleDb } from '../../../database/db.types.js';
 import type { BillerAdapter } from '../../../database/schema/index.js';
+import { createElectroCoMockServer } from '../../../../mock-billers/electroco.mock.js';
 import { ElectroCoAdapter } from '../adapters/electroco/electroco.adapter.js';
 import {
+  DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
   DEFAULT_ELECTROCO_V1_CONFIG,
+  DEFAULT_ELECTROCO_V2_CONFIG,
+  ELECTROCO_CONFIG,
   egpToPiasters,
   loadElectroCoConfig,
   piastersToEgp,
@@ -44,7 +48,20 @@ function createMockTransport(
   };
 }
 
-describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
+function expectedHmac(
+  secret: string,
+  method: string,
+  path: string,
+  timestamp: string,
+  body: string,
+): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${method.toUpperCase()}\n${path}\n${timestamp}\n${body}`)
+    .digest('hex');
+}
+
+describe('ElectroCoAdapter (Phase 2 API v2 — Isolated Change Request)', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -77,8 +94,11 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
     });
   });
 
-  describe('Phase 1 (v1) synchronous REST/JSON inquiry, payment, and requery', () => {
-    it('performs fast synchronous bill inquiry by meter number and returns canonical Confirmed DTO', async () => {
+  describe('API v2 active default: renamed fields, piaster integers, and mandatory HMAC signing', () => {
+    it('performs signed v2 bill inquiry by meter_id and converts piaster integers to exact canonical EGP strings', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-18T00:00:00.000Z'));
+
       let capturedReq: BillerHttpTransportRequest | undefined;
       const { transport } = createMockTransport((req) => {
         capturedReq = req;
@@ -86,25 +106,26 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
           statusCode: 200,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'CONFIRMED',
-            meterNumber: 'MTR-900100',
-            customerName: 'Nadia Mansour',
-            dueAmount: '350.25',
-            minimumAmount: '50.00',
-            maximumAmount: '350.25',
-            allowsPartialPayment: true,
-            allowsOverpayment: false,
-            dueDate: '2026-12-25',
-            inquiryReference: 'ELC-INQ-77',
+            tx_status: 'CONFIRMED',
+            meter_id: 'MTR-900100',
+            subscriber_name: 'Nadia Mansour',
+            due_amount_piasters: 35025,
+            min_amount_piasters: 5000,
+            max_amount_piasters: 35025,
+            partial_allowed: true,
+            overpay_allowed: false,
+            bill_due_date: '2026-12-25',
+            lookup_ref: 'ELC-V2-INQ-77',
           }),
         };
       });
 
       const client = new BillerHttpClient(
         'biller-electroco',
-        'http://electroco.local/api/v1',
+        'http://electroco.local',
         { transport },
       );
+      // Uses default config (now v2!)
       const adapter = new ElectroCoAdapter({
         billerId: 'biller-electroco',
         httpClient: client,
@@ -118,11 +139,24 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
 
       expect(capturedReq?.method).toBe('POST');
       expect(capturedReq?.url.toString()).toBe(
-        'http://electroco.local/api/v1/bills/inquire',
+        'http://electroco.local/v2/meters/lookup',
       );
+      expect(capturedReq?.headers['x-electroco-api-version']).toBe('v2');
       expect(JSON.parse(capturedReq?.body ?? '{}')).toEqual({
-        meterNumber: 'MTR-900100',
+        meter_id: 'MTR-900100',
       });
+
+      const expectedTs = '2026-12-18T00:00:00.000Z';
+      expect(capturedReq?.headers['x-electroco-timestamp']).toBe(expectedTs);
+      expect(capturedReq?.headers['x-electroco-signature']).toBe(
+        expectedHmac(
+          DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
+          'POST',
+          '/v2/meters/lookup',
+          expectedTs,
+          capturedReq?.body ?? '',
+        ),
+      );
 
       expect(result).toEqual({
         status: BILLER_RESULT_STATUS.Confirmed,
@@ -135,13 +169,16 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
         allowsPartialPayment: true,
         allowsOverpayment: false,
         dueDate: '2026-12-25',
-        billerInquiryReference: 'ELC-INQ-77',
+        billerInquiryReference: 'ELC-V2-INQ-77',
       });
 
       client.destroy();
     });
 
-    it('performs immediate synchronous payment confirmation with exact EGP amount and Idempotency-Key header', async () => {
+    it('performs signed v2 payment with renamed fields and exact EGP-to-piaster integer conversion (zero IEEE-754 drift)', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-18T00:10:00.000Z'));
+
       let capturedReq: BillerHttpTransportRequest | undefined;
       const { transport } = createMockTransport((req) => {
         capturedReq = req;
@@ -149,18 +186,18 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
           statusCode: 200,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'CONFIRMED',
-            transactionId: 'ELC-TXN-20261213-01',
-            receiptNumber: 'ELC-RCP-8881',
-            amount: '350.25',
-            paidAt: '2026-12-13T20:00:00.000Z',
+            tx_status: 'CONFIRMED',
+            provider_tx_id: 'ELC-V2-TXN-20261218-01',
+            provider_receipt_no: 'ELC-V2-RCP-8881',
+            settled_amount_piasters: 1999,
+            settled_at: '2026-12-18T00:10:00.000Z',
           }),
         };
       });
 
       const client = new BillerHttpClient(
         'biller-electroco',
-        'http://electroco.local/api/v1',
+        'http://electroco.local',
         { transport },
       );
       const adapter = new ElectroCoAdapter({
@@ -168,88 +205,115 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
         httpClient: client,
       });
 
+      // IEEE-754 trap: 19.99 * 100 in binary float would be 1998.9999999999998
       const result = await adapter.pay({
-        paymentReference: 'PAY-20261213-0001',
-        idempotencyKey: 'idem-electro-001',
+        paymentReference: 'PAY-20261218-0001',
+        idempotencyKey: 'idem-electro-v2-001',
         billerId: 'biller-electroco',
         serviceId: 'svc-elec',
         customerIdentifier: 'MTR-900100',
-        amount: '350.25',
+        amount: '19.99',
         currency: 'EGP',
       });
 
       expect(capturedReq?.method).toBe('POST');
       expect(capturedReq?.url.toString()).toBe(
-        'http://electroco.local/api/v1/payments',
+        'http://electroco.local/v2/transactions/settle',
       );
-      expect(capturedReq?.headers['idempotency-key']).toBe('idem-electro-001');
+      expect(capturedReq?.headers['idempotency-key']).toBe(
+        'idem-electro-v2-001',
+      );
+      expect(capturedReq?.headers['x-electroco-api-version']).toBe('v2');
       expect(JSON.parse(capturedReq?.body ?? '{}')).toEqual({
-        meterNumber: 'MTR-900100',
-        paymentReference: 'PAY-20261213-0001',
-        idempotencyKey: 'idem-electro-001',
-        amount: '350.25',
-        currency: 'EGP',
+        meter_id: 'MTR-900100',
+        merchant_ref: 'PAY-20261218-0001',
+        client_idempotency_id: 'idem-electro-v2-001',
+        amount_piasters: 1999,
+        currency_iso: 'EGP',
       });
+
+      const expectedTs = '2026-12-18T00:10:00.000Z';
+      expect(capturedReq?.headers['x-electroco-timestamp']).toBe(expectedTs);
+      expect(capturedReq?.headers['x-electroco-signature']).toBe(
+        expectedHmac(
+          DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
+          'POST',
+          '/v2/transactions/settle',
+          expectedTs,
+          capturedReq?.body ?? '',
+        ),
+      );
 
       expect(result).toEqual({
         status: BILLER_RESULT_STATUS.Confirmed,
-        paymentReference: 'PAY-20261213-0001',
-        billerTransactionId: 'ELC-TXN-20261213-01',
-        amount: '350.25',
+        paymentReference: 'PAY-20261218-0001',
+        billerTransactionId: 'ELC-V2-TXN-20261218-01',
+        amount: '19.99',
         currency: 'EGP',
-        confirmedAt: new Date('2026-12-13T20:00:00.000Z'),
-        receiptNumber: 'ELC-RCP-8881',
+        confirmedAt: new Date('2026-12-18T00:10:00.000Z'),
+        receiptNumber: 'ELC-V2-RCP-8881',
       });
 
       client.destroy();
     });
 
-    it('performs synchronous requery and maps Confirmed, Accepted, Refused (404/declined), and TechnicalError (5xx)', async () => {
+    it('performs signed v2 requery and maps Confirmed (piasters -> EGP), Accepted, Refused (404), TechnicalError (5xx & 401 signature failure)', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-18T00:15:00.000Z'));
+
       const responses: BillerHttpTransportResponse[] = [
         {
           statusCode: 200,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'CONFIRMED',
-            transactionId: 'ELC-TXN-1',
-            amount: '120.00',
-            paidAt: '2026-12-13T20:05:00.000Z',
+            tx_status: 'CONFIRMED',
+            provider_tx_id: 'ELC-V2-TXN-1',
+            settled_amount_piasters: 12000,
+            settled_at: '2026-12-18T00:05:00.000Z',
           }),
         },
         {
           statusCode: 200,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'PENDING',
-            transactionId: 'ELC-TXN-2',
+            tx_status: 'PENDING',
+            provider_tx_id: 'ELC-V2-TXN-2',
           }),
         },
         {
           statusCode: 404,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            errorCode: 'ELC_PAYMENT_NOT_FOUND',
+            err_code: 'ELC_PAYMENT_NOT_FOUND',
           }),
         },
         {
           statusCode: 503,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            errorCode: 'ELC_UPSTREAM_DOWN',
+            err_code: 'ELC_UPSTREAM_DOWN',
+          }),
+        },
+        {
+          statusCode: 401,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            tx_status: 'REFUSED',
+            err_code: 'ELC_INVALID_SIGNATURE',
           }),
         },
       ];
 
       let callIndex = 0;
-      const requestedUrls: string[] = [];
+      const capturedRequests: BillerHttpTransportRequest[] = [];
       const { transport } = createMockTransport((req) => {
-        requestedUrls.push(req.url.toString());
+        capturedRequests.push(req);
         return responses[callIndex++]!;
       });
 
       const client = new BillerHttpClient(
         'biller-electroco',
-        'http://electroco.local/api/v1',
+        'http://electroco.local',
         { transport },
       );
       const adapter = new ElectroCoAdapter({
@@ -261,18 +325,33 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
       expect(confirmed).toEqual({
         status: BILLER_RESULT_STATUS.Confirmed,
         paymentReference: 'PAY-REQ-1',
-        billerTransactionId: 'ELC-TXN-1',
+        billerTransactionId: 'ELC-V2-TXN-1',
         amount: '120.00',
         currency: 'EGP',
-        confirmedAt: new Date('2026-12-13T20:05:00.000Z'),
+        confirmedAt: new Date('2026-12-18T00:05:00.000Z'),
         receiptNumber: null,
       });
+
+      // Verify GET requery request was also signed with HMAC-SHA256!
+      const req1 = capturedRequests[0]!;
+      expect(req1.url.toString()).toBe(
+        'http://electroco.local/v2/transactions/PAY-REQ-1',
+      );
+      expect(req1.headers['x-electroco-signature']).toBe(
+        expectedHmac(
+          DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
+          'GET',
+          '/v2/transactions/PAY-REQ-1',
+          '2026-12-18T00:15:00.000Z',
+          '',
+        ),
+      );
 
       const accepted = await adapter.requery('PAY-REQ-2');
       expect(accepted).toMatchObject({
         status: BILLER_RESULT_STATUS.Accepted,
         paymentReference: 'PAY-REQ-2',
-        billerTransactionId: 'ELC-TXN-2',
+        billerTransactionId: 'ELC-V2-TXN-2',
         amount: null,
         currency: 'EGP',
       });
@@ -295,24 +374,27 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
         httpStatus: 503,
       });
 
-      expect(requestedUrls).toEqual([
-        'http://electroco.local/api/v1/payments/PAY-REQ-1',
-        'http://electroco.local/api/v1/payments/PAY-REQ-2',
-        'http://electroco.local/api/v1/payments/PAY-REQ-3',
-        'http://electroco.local/api/v1/payments/PAY-REQ-4',
-      ]);
+      // Upstream 401 signature error maps to TechnicalError (not customer refusal)
+      const authErr = await adapter.requery('PAY-REQ-5');
+      expect(authErr).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference: 'PAY-REQ-5',
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        rawBillerErrorCode: 'ELC_INVALID_SIGNATURE',
+        httpStatus: 401,
+      });
 
       client.destroy();
     });
 
-    it('maps proprietary ElectroCo errors to customer-safe reasons while preserving rawBillerErrorCode, and handles malformed JSON safely', async () => {
+    it('maps proprietary ElectroCo v2 err_code values to customer-safe reasons while preserving rawBillerErrorCode, and handles malformed JSON safely', async () => {
       const responses: BillerHttpTransportResponse[] = [
         {
           statusCode: 422,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'REFUSED',
-            errorCode: 'ELC_METER_NOT_FOUND',
+            tx_status: 'REFUSED',
+            err_code: 'ELC_METER_NOT_FOUND',
             message: 'Internal SQL meter lookup failed for MTR-404',
           }),
         },
@@ -320,17 +402,17 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
           statusCode: 409,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'REFUSED',
-            errorCode: 'ELC_DUPLICATE_PAYMENT',
-            transactionId: 'ELC-PREV-TXN',
+            tx_status: 'REFUSED',
+            err_code: 'ELC_DUPLICATE_PAYMENT',
+            provider_tx_id: 'ELC-V2-PREV-TXN',
           }),
         },
         {
           statusCode: 422,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            status: 'REFUSED',
-            errorCode: 'ELC_PROPRIETARY_999',
+            tx_status: 'REFUSED',
+            err_code: 'ELC_PROPRIETARY_999',
           }),
         },
         {
@@ -344,7 +426,7 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
       const { transport } = createMockTransport(() => responses[idx++]!);
       const client = new BillerHttpClient(
         'biller-electroco',
-        'http://electroco.local/api/v1',
+        'http://electroco.local',
         { transport },
       );
       const adapter = new ElectroCoAdapter({
@@ -380,7 +462,7 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
       expect(duplicate).toMatchObject({
         status: BILLER_RESULT_STATUS.Refused,
         paymentReference: 'PAY-DUP-1',
-        billerTransactionId: 'ELC-PREV-TXN',
+        billerTransactionId: 'ELC-V2-PREV-TXN',
         canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.DUPLICATE_PAYMENT,
         rawBillerErrorCode: 'ELC_DUPLICATE_PAYMENT',
       });
@@ -424,7 +506,7 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
       client.destroy();
     });
 
-    it('enforces the strict 10-second timeout on hanging ElectroCo calls and returns canonical Timeout DTO', async () => {
+    it('enforces the strict 10-second timeout on hanging ElectroCo v2 calls and returns canonical Timeout DTO', async () => {
       vi.useFakeTimers();
       const { transport } = createMockTransport(
         (req) =>
@@ -443,7 +525,7 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
 
       const client = new BillerHttpClient(
         'biller-electroco',
-        'http://electroco.local/api/v1',
+        'http://electroco.local',
         { transport },
       );
       const adapter = new ElectroCoAdapter({
@@ -475,190 +557,224 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
     });
   });
 
-  describe('Hard Case 8 & QA4: Phase 2 v2 isolation (renamed fields, piaster integers, HMAC request signing)', () => {
-    it('supports API v2 field renames, exact EGP-to-piaster integer conversion, and HMAC request signing purely via ElectroCoConfig', async () => {
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-12-13T21:30:00.000Z'));
+  describe('Configuration defaults, mandatory v2 signing guards, and v1 rollback compatibility', () => {
+    it('defaults loadElectroCoConfig() to v2 (piasters + mandatory signing + renamed v2 fields) and fails closed in production without a secret', () => {
+      const defaultConfig = loadElectroCoConfig({});
+      expect(defaultConfig.apiVersion).toBe('v2');
+      expect(defaultConfig.currencyUnit).toBe('PIASTERS_INTEGER');
+      expect(defaultConfig.signing.enabled).toBe(true);
+      expect(defaultConfig.endpoints).toEqual(
+        DEFAULT_ELECTROCO_V2_CONFIG.endpoints,
+      );
+      expect(defaultConfig.fieldNames).toEqual(
+        DEFAULT_ELECTROCO_V2_CONFIG.fieldNames,
+      );
 
-      const signingSecret = 'electroco-v2-hmac-secret-key';
-      const v2Config: ElectroCoConfig = {
-        ...DEFAULT_ELECTROCO_V1_CONFIG,
-        apiVersion: 'v2',
-        currencyUnit: 'PIASTERS_INTEGER',
-        endpoints: {
-          inquire: '/v2/meters/lookup',
-          pay: '/v2/transactions/settle',
-          requery: '/v2/transactions/{paymentReference}',
-        },
-        fieldNames: {
-          request: {
-            meterNumber: 'meter_id',
-            paymentReference: 'merchant_ref',
-            idempotencyKey: 'client_idempotency_id',
-            amount: 'amount_piasters',
-            currency: 'currency_iso',
-          },
-          response: {
-            status: 'tx_status',
-            meterNumber: 'meter_id',
-            customerName: 'subscriber_name',
-            dueAmount: 'due_amount_piasters',
-            minimumAmount: 'min_amount_piasters',
-            maximumAmount: 'max_amount_piasters',
-            allowsPartialPayment: 'partial_allowed',
-            allowsOverpayment: 'overpay_allowed',
-            dueDate: 'bill_due_date',
-            inquiryReference: 'lookup_ref',
-            transactionId: 'provider_tx_id',
-            receiptNumber: 'provider_receipt_no',
-            amount: 'settled_amount_piasters',
-            paidAt: 'settled_at',
-            errorCode: 'err_code',
-          },
-        },
-        signing: {
-          enabled: true,
-          secret: signingSecret,
-          headerName: 'x-electroco-signature',
-          timestampHeaderName: 'x-electroco-timestamp',
-        },
-      };
+      // Production MUST fail closed if ELECTROCO_SIGNING_SECRET is missing
+      expect(() =>
+        loadElectroCoConfig({
+          NODE_ENV: 'production',
+        }),
+      ).toThrow(BillerConfigurationError);
 
-      const capturedRequests: BillerHttpTransportRequest[] = [];
-      const { transport } = createMockTransport((req) => {
-        capturedRequests.push(req);
-        if (req.url.pathname.endsWith('/v2/meters/lookup')) {
-          return {
-            statusCode: 200,
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              tx_status: 'CONFIRMED',
-              meter_id: 'MTR-V2-001',
-              subscriber_name: 'Karim Adel',
-              due_amount_piasters: 42550,
-              min_amount_piasters: 1000,
-              max_amount_piasters: 42550,
-              partial_allowed: true,
-              overpay_allowed: false,
-              bill_due_date: '2026-12-30',
-              lookup_ref: 'V2-LKP-9',
+      // Explicitly blank secret ALWAYS fails closed
+      expect(() =>
+        loadElectroCoConfig({
+          ELECTROCO_SIGNING_SECRET: '   ',
+        }),
+      ).toThrow(BillerConfigurationError);
+
+      // Disabling signing while on v2 MUST be rejected
+      expect(() =>
+        loadElectroCoConfig({
+          ELECTROCO_API_VERSION: 'v2',
+          ELECTROCO_SIGNING_ENABLED: 'false',
+        }),
+      ).toThrow(BillerConfigurationError);
+
+      // Constructing ElectroCoAdapter with v2 & signing disabled throws immediately
+      const client = new BillerHttpClient(
+        'biller-electroco',
+        'http://electroco.local',
+      );
+      try {
+        const unsignedV2: ElectroCoConfig = {
+          ...DEFAULT_ELECTROCO_V2_CONFIG,
+          signing: {
+            ...DEFAULT_ELECTROCO_V2_CONFIG.signing,
+            enabled: false,
+          },
+        };
+        expect(
+          () =>
+            new ElectroCoAdapter({
+              billerId: 'biller-electroco',
+              httpClient: client,
+              config: unsignedV2,
             }),
-          };
-        }
+        ).toThrow(BillerConfigurationError);
+      } finally {
+        client.destroy();
+      }
+    });
 
+    it('still supports explicit rollback to API v1 via ELECTROCO_API_VERSION=v1 / DEFAULT_ELECTROCO_V1_CONFIG', async () => {
+      const v1Config = loadElectroCoConfig({ ELECTROCO_API_VERSION: 'v1' });
+      expect(v1Config.apiVersion).toBe('v1');
+      expect(v1Config.currencyUnit).toBe('EGP_STRING');
+      expect(v1Config.signing.enabled).toBe(false);
+      expect(v1Config.fieldNames).toEqual(DEFAULT_ELECTROCO_V1_CONFIG.fieldNames);
+
+      let capturedReq: BillerHttpTransportRequest | undefined;
+      const { transport } = createMockTransport((req) => {
+        capturedReq = req;
         return {
           statusCode: 200,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            tx_status: 'CONFIRMED',
-            provider_tx_id: 'ELC-V2-TXN-55',
-            provider_receipt_no: 'ELC-V2-RCP-55',
-            settled_amount_piasters: 1999,
-            settled_at: '2026-12-13T21:30:00.000Z',
+            status: 'CONFIRMED',
+            transactionId: 'ELC-V1-TXN-1',
+            amount: '250.00',
+            paidAt: '2026-12-18T00:00:00.000Z',
           }),
         };
       });
 
       const client = new BillerHttpClient(
         'biller-electroco',
-        'http://electroco.local',
+        'http://electroco.local/api/v1',
         { transport },
       );
       const adapter = new ElectroCoAdapter({
         billerId: 'biller-electroco',
         httpClient: client,
-        config: v2Config,
+        config: v1Config,
       });
 
-      // 1. Inquiry maps v2 piaster integer (42550) -> canonical EGP string '425.50'
-      const inquiryResult = await adapter.inquire({
+      const res = await adapter.pay({
+        paymentReference: 'PAY-V1-ROLLBACK',
+        idempotencyKey: 'idem-v1-rollback',
         billerId: 'biller-electroco',
         serviceId: 'svc-elec',
-        customerIdentifier: 'MTR-V2-001',
-      });
-      expect(inquiryResult).toEqual({
-        status: BILLER_RESULT_STATUS.Confirmed,
-        customerIdentifier: 'MTR-V2-001',
-        customerName: 'Karim Adel',
-        dueAmount: '425.50',
-        currency: 'EGP',
-        minimumAmount: '10.00',
-        maximumAmount: '425.50',
-        allowsPartialPayment: true,
-        allowsOverpayment: false,
-        dueDate: '2026-12-30',
-        billerInquiryReference: 'V2-LKP-9',
-      });
-
-      // 2. Payment sends renamed v2 fields + exact integer piasters (19.99 -> 1999) + HMAC signature
-      const payResult = await adapter.pay({
-        paymentReference: 'PAY-V2-001',
-        idempotencyKey: 'idem-v2-001',
-        billerId: 'biller-electroco',
-        serviceId: 'svc-elec',
-        customerIdentifier: 'MTR-V2-001',
-        amount: '19.99',
+        customerIdentifier: 'MTR-1001',
+        amount: '250.00',
         currency: 'EGP',
       });
 
-      expect(payResult).toEqual({
-        status: BILLER_RESULT_STATUS.Confirmed,
-        paymentReference: 'PAY-V2-001',
-        billerTransactionId: 'ELC-V2-TXN-55',
-        amount: '19.99',
-        currency: 'EGP',
-        confirmedAt: new Date('2026-12-13T21:30:00.000Z'),
-        receiptNumber: 'ELC-V2-RCP-55',
-      });
-
-      const payReq = capturedRequests[1]!;
-      expect(payReq.url.toString()).toBe(
-        'http://electroco.local/v2/transactions/settle',
+      expect(capturedReq?.url.toString()).toBe(
+        'http://electroco.local/api/v1/payments',
       );
-      expect(JSON.parse(payReq.body ?? '{}')).toEqual({
-        meter_id: 'MTR-V2-001',
-        merchant_ref: 'PAY-V2-001',
-        client_idempotency_id: 'idem-v2-001',
-        amount_piasters: 1999,
-        currency_iso: 'EGP',
+      expect(capturedReq?.headers['x-electroco-signature']).toBeUndefined();
+      expect(JSON.parse(capturedReq?.body ?? '{}')).toEqual({
+        meterNumber: 'MTR-1001',
+        paymentReference: 'PAY-V1-ROLLBACK',
+        idempotencyKey: 'idem-v1-rollback',
+        amount: '250.00',
+        currency: 'EGP',
       });
-
-      // Verify HMAC-SHA256 signature header matches canonical signing format
-      const expectedTimestamp = '2026-12-13T21:30:00.000Z';
-      const expectedSigningPayload = `POST\n/v2/transactions/settle\n${expectedTimestamp}\n${payReq.body}`;
-      const expectedSignature = crypto
-        .createHmac('sha256', signingSecret)
-        .update(expectedSigningPayload)
-        .digest('hex');
-
-      expect(payReq.headers['x-electroco-timestamp']).toBe(expectedTimestamp);
-      expect(payReq.headers['x-electroco-signature']).toBe(expectedSignature);
+      expect(res.status).toBe(BILLER_RESULT_STATUS.Confirmed);
 
       client.destroy();
     });
 
-    it('throws BillerConfigurationError when request signing is enabled without a signing secret', () => {
-      expect(() =>
-        loadElectroCoConfig({
-          ELECTROCO_SIGNING_ENABLED: 'true',
-        }),
-      ).toThrow(BillerConfigurationError);
+    it('rejects requests with an invalid HMAC signature against the live ElectroCo v2 mock server and signs path-prefixed baseUrls accurately', async () => {
+      const mockServer = await createElectroCoMockServer({
+        port: 0,
+        signingSecret: 'server-v2-secret',
+      });
 
-      const defaultConfig = loadElectroCoConfig({});
-      expect(defaultConfig.apiVersion).toBe('v1');
-      expect(defaultConfig.currencyUnit).toBe('EGP_STRING');
-      expect(defaultConfig.signing.enabled).toBe(false);
+      const wrongSecretClient = new BillerHttpClient(
+        'biller-electroco-bad-sig',
+        mockServer.baseUrl,
+      );
+      try {
+        const wrongSecretAdapter = new ElectroCoAdapter({
+          billerId: 'biller-electroco-bad-sig',
+          httpClient: wrongSecretClient,
+          config: {
+            ...DEFAULT_ELECTROCO_V2_CONFIG,
+            signing: {
+              ...DEFAULT_ELECTROCO_V2_CONFIG.signing,
+              secret: 'wrong-client-secret',
+            },
+          },
+        });
+
+        const rejected = await wrongSecretAdapter.inquire({
+          billerId: 'biller-electroco-bad-sig',
+          serviceId: 'svc-elec',
+          customerIdentifier: 'MTR-1001',
+        });
+        expect(rejected).toMatchObject({
+          status: BILLER_RESULT_STATUS.TechnicalError,
+          canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+          rawBillerErrorCode: 'ELC_INVALID_SIGNATURE',
+          httpStatus: 401,
+        });
+      } finally {
+        wrongSecretClient.destroy();
+        await mockServer.close();
+      }
+
+      // Path-prefixed baseUrl signs the exact full request pathname
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-18T00:20:00.000Z'));
+
+      let capturedReq: BillerHttpTransportRequest | undefined;
+      const { transport } = createMockTransport((req) => {
+        capturedReq = req;
+        return {
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            tx_status: 'CONFIRMED',
+            meter_id: 'MTR-1001',
+            due_amount_piasters: 10000,
+          }),
+        };
+      });
+
+      const prefixedClient = new BillerHttpClient(
+        'biller-electroco-prefixed',
+        'http://electroco.local/partner',
+        { transport },
+      );
+      try {
+        const prefixedAdapter = new ElectroCoAdapter({
+          billerId: 'biller-electroco-prefixed',
+          httpClient: prefixedClient,
+        });
+
+        const res = await prefixedAdapter.inquire({
+          billerId: 'biller-electroco-prefixed',
+          serviceId: 'svc-elec',
+          customerIdentifier: 'MTR-1001',
+        });
+        expect(res.status).toBe(BILLER_RESULT_STATUS.Confirmed);
+        expect(capturedReq?.url.pathname).toBe('/partner/v2/meters/lookup');
+        expect(capturedReq?.headers['x-electroco-signature']).toBe(
+          expectedHmac(
+            DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
+            'POST',
+            '/partner/v2/meters/lookup',
+            '2026-12-18T00:20:00.000Z',
+            capturedReq?.body ?? '',
+          ),
+        );
+      } finally {
+        prefixedClient.destroy();
+      }
     });
   });
 
   describe('NestJS DI & BillerAdapterFactory integration', () => {
-    it('resolves ElectroCoAdapter via BillerAdapterFactory inside BillerIntegrationModule', async () => {
+    it('resolves ElectroCoAdapter wired with v2 config via BillerAdapterFactory inside BillerIntegrationModule', async () => {
       const mockDb = {} as unknown as DrizzleDb;
       const adapterRow: BillerAdapter = {
         adapterId: 'adapter-elc-1',
         billerId: 'biller-electroco-uuid',
         adapterType: 'REST_JSON',
-        endpointUrl: 'http://electroco.local/api/v1',
+        endpointUrl: 'http://electroco.local',
         isActive: true,
         updatedAt: new Date(),
       };
@@ -673,6 +789,11 @@ describe('ElectroCoAdapter (REST/JSON — Isolated for Phase 2 v2)', () => {
           return undefined;
         })
         .compile();
+
+      const injectedConfig = moduleRef.get<ElectroCoConfig>(ELECTROCO_CONFIG);
+      expect(injectedConfig.apiVersion).toBe('v2');
+      expect(injectedConfig.currencyUnit).toBe('PIASTERS_INTEGER');
+      expect(injectedConfig.signing.enabled).toBe(true);
 
       const repo = moduleRef.get(BillerAdapterRepository);
       vi.spyOn(repo, 'findByBillerId').mockResolvedValueOnce(adapterRow);
