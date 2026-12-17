@@ -9,7 +9,7 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-development}
       PORT: ${PORT:-3000}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://paylink:paylink_dev_pass@postgres:5432/paylink_db}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-paylink}:${POSTGRES_PASSWORD:-paylink_dev_pass}@postgres:5432/${POSTGRES_DB:-paylink_db}
       JWT_SECRET: ${JWT_SECRET:-Pxb2V3eB2gyRBwyF1h4+2FExMmFxtDo4mExkZnsR+Xc=}
       JWT_ISSUER: ${JWT_ISSUER:-paylink-api}
       JWT_AUDIENCE: ${JWT_AUDIENCE:-paylink-http-client}
