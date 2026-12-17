@@ -2,6 +2,7 @@ import { forwardRef, Module } from '@nestjs/common';
 import { AuditModule } from '../audit/audit.module.js';
 import { BillerCatalogModule } from '../biller-catalog/biller-catalog.module.js';
 import { PaymentProcessingModule } from '../payment-processing/payment-processing.module.js';
+import { PaymentsService } from '../payment-processing/services/payments.service.js';
 import { AquaCoAdapter } from './adapters/aquaco/aquaco.adapter.js';
 import { ElectroCoAdapter } from './adapters/electroco/electroco.adapter.js';
 import {
@@ -147,7 +148,7 @@ function createNetCoAdapterCreator(
     BillerAdapterFactory,
     {
       provide: PAYMENT_FINALIZATION_PORT,
-      useValue: undefined,
+      useExisting: PaymentsService,
     },
     {
       provide: REQUERY_SCHEDULE_CONFIG,
