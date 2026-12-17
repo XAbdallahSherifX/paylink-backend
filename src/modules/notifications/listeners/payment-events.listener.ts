@@ -1,23 +1,43 @@
-import { Injectable } from '@nestjs/common';
-import type {
-  PaymentCompletedNotificationEvent,
-  PaymentFailedNotificationEvent,
+import { Injectable, Logger } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
+import {
+  PAYMENT_EVENTS,
+  type PaymentCompletedNotificationEvent,
+  type PaymentFailedNotificationEvent,
 } from '../contracts/payment-events.contract.js';
 import { NotificationsService } from '../notifications.service.js';
 
 @Injectable()
 export class PaymentEventsListener {
-  constructor(protected readonly notificationsService: NotificationsService) {}
+  private readonly logger = new Logger(PaymentEventsListener.name);
 
+  constructor(private readonly notificationsService: NotificationsService) {}
+
+  @OnEvent(PAYMENT_EVENTS.COMPLETED, { async: true })
   async onPaymentCompleted(
-    _event: PaymentCompletedNotificationEvent,
+    event: PaymentCompletedNotificationEvent,
   ): Promise<void> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    try {
+      await this.notificationsService.handlePaymentCompleted(event);
+    } catch (error) {
+      this.logger.error(
+        `Failed handling "${PAYMENT_EVENTS.COMPLETED}" for payment ${event.paymentReference}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
   }
 
+  @OnEvent(PAYMENT_EVENTS.FAILED, { async: true })
   async onPaymentFailed(
-    _event: PaymentFailedNotificationEvent,
+    event: PaymentFailedNotificationEvent,
   ): Promise<void> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    try {
+      await this.notificationsService.handlePaymentFailed(event);
+    } catch (error) {
+      this.logger.error(
+        `Failed handling "${PAYMENT_EVENTS.FAILED}" for payment ${event.paymentReference}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
   }
 }

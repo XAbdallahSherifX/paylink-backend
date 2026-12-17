@@ -6,5 +6,5 @@ export * from './listeners/payment-events.listener.js';
 export * from './notifications.module.js';
 export * from './notifications.service.js';
 export * from './ports/notification-provider.port.js';
-export * from './providers/stub-notification.providers.js';
+export * from './providers/log-notification.providers.js';
 export * from './repositories/notification.repository.js';

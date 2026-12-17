@@ -239,6 +239,10 @@ export class PaymentsService {
           billerId: prepared.biller.billerId,
           fundingWalletId: prepared.fundingWalletId,
           requestPayloadHash: prepared.requestPayloadHash,
+          billerName: prepared.biller.name,
+          customerMobile: prepared.notificationContact.customerMobile,
+          customerDeviceToken: prepared.notificationContact.customerDeviceToken,
+          customerEmail: prepared.notificationContact.customerEmail,
         },
         now,
       );

@@ -1,6 +1,11 @@
 import { InjectDrizzle } from '@nestjs/drizzle';
 import { Injectable } from '@nestjs/common';
+import { and, asc, eq, isNotNull, lt, lte } from 'drizzle-orm';
 import type { DrizzleDb } from '../../../database/db.types.js';
+import {
+  notifications,
+  type Notification,
+} from '../../../database/schema/index.js';
 import type {
   CreatePendingNotificationInput,
   MarkRetryScheduledInput,
@@ -8,6 +13,25 @@ import type {
   NotificationIdempotencyKey,
   NotificationRecord,
 } from '../contracts/notification-record.contract.js';
+
+function mapRowToRecord(row: Notification): NotificationRecord {
+  return {
+    notificationId: row.notificationId,
+    userId: row.userId,
+    paymentId: row.paymentId,
+    paymentReference: row.paymentReference,
+    outcome: row.outcome,
+    channel: row.channel,
+    recipientAddress: row.recipientAddress,
+    messageBody: row.messageBody,
+    status: row.status,
+    retryCount: row.retryCount,
+    lastError: row.lastError,
+    nextRetryAt: row.nextRetryAt,
+    deliveredAt: row.deliveredAt,
+    createdAt: row.createdAt,
+  };
+}
 
 export abstract class NotificationRepository {
   abstract createPending(
@@ -45,41 +69,144 @@ export class DrizzleNotificationRepository extends NotificationRepository {
   }
 
   async createPending(
-    _input: CreatePendingNotificationInput,
+    input: CreatePendingNotificationInput,
   ): Promise<NotificationRecord> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    const [inserted] = await this.db
+      .insert(notifications)
+      .values({
+        userId: input.userId,
+        paymentId: input.paymentId,
+        paymentReference: input.paymentReference,
+        outcome: input.outcome,
+        channel: input.channel,
+        recipientAddress: input.recipientAddress,
+        messageBody: input.messageBody,
+        status: 'Pending',
+        retryCount: 0,
+        lastError: null,
+        nextRetryAt: null,
+        deliveredAt: null,
+      })
+      .onConflictDoNothing({
+        target: [
+          notifications.paymentReference,
+          notifications.channel,
+          notifications.outcome,
+        ],
+      })
+      .returning();
+
+    if (!inserted) {
+      throw Object.assign(
+        new Error(
+          `Duplicate notification for ${input.paymentReference} (${input.channel}/${input.outcome})`,
+        ),
+        { code: '23505' },
+      );
+    }
+
+    return mapRowToRecord(inserted);
   }
 
   async findExisting(
-    _key: NotificationIdempotencyKey,
+    key: NotificationIdempotencyKey,
   ): Promise<NotificationRecord | null> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    const [found] = await this.db
+      .select()
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.paymentReference, key.paymentReference),
+          eq(notifications.channel, key.channel),
+          eq(notifications.outcome, key.outcome),
+        ),
+      )
+      .limit(1);
+
+    return found ? mapRowToRecord(found) : null;
   }
 
   async markDelivered(
-    _notificationId: string,
-    _deliveredAt: Date,
+    notificationId: string,
+    deliveredAt: Date,
   ): Promise<NotificationRecord> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    const [updated] = await this.db
+      .update(notifications)
+      .set({
+        status: 'Delivered',
+        deliveredAt,
+        nextRetryAt: null,
+      })
+      .where(eq(notifications.notificationId, notificationId))
+      .returning();
+
+    if (!updated) {
+      throw new Error(`Notification "${notificationId}" was not found`);
+    }
+    return mapRowToRecord(updated);
   }
 
   async markRetryScheduled(
-    _notificationId: string,
-    _update: MarkRetryScheduledInput,
+    notificationId: string,
+    update: MarkRetryScheduledInput,
   ): Promise<NotificationRecord> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    const [updated] = await this.db
+      .update(notifications)
+      .set({
+        status: 'Pending',
+        retryCount: update.retryCount,
+        lastError: update.lastError,
+        nextRetryAt: update.nextRetryAt,
+        deliveredAt: null,
+      })
+      .where(eq(notifications.notificationId, notificationId))
+      .returning();
+
+    if (!updated) {
+      throw new Error(`Notification "${notificationId}" was not found`);
+    }
+    return mapRowToRecord(updated);
   }
 
   async markUndelivered(
-    _notificationId: string,
-    _update: MarkUndeliveredInput,
+    notificationId: string,
+    update: MarkUndeliveredInput,
   ): Promise<NotificationRecord> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    const [updated] = await this.db
+      .update(notifications)
+      .set({
+        status: 'Undelivered',
+        retryCount: update.retryCount,
+        lastError: update.lastError,
+        nextRetryAt: null,
+        deliveredAt: null,
+      })
+      .where(eq(notifications.notificationId, notificationId))
+      .returning();
+
+    if (!updated) {
+      throw new Error(`Notification "${notificationId}" was not found`);
+    }
+    return mapRowToRecord(updated);
   }
 
   async findPendingRetries(
-    _maxRetries: number,
+    maxRetries: number,
   ): Promise<NotificationRecord[]> {
-    throw new Error('NOT_IMPLEMENTED (Phase 2)');
+    const now = new Date();
+    const rows = await this.db
+      .select()
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.status, 'Pending'),
+          lt(notifications.retryCount, maxRetries),
+          isNotNull(notifications.nextRetryAt),
+          lte(notifications.nextRetryAt, now),
+        ),
+      )
+      .orderBy(asc(notifications.createdAt));
+
+    return rows.map(mapRowToRecord);
   }
 }

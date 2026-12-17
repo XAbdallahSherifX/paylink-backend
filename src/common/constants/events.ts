@@ -20,6 +20,10 @@ export interface PaymentCompletedEvent {
   serviceFee: string;
   totalAmount: string;
   completedAt: Date;
+  billerName?: string;
+  customerMobile?: string | null;
+  customerDeviceToken?: string | null;
+  customerEmail?: string | null;
 }
 
 export interface PaymentFailedEvent {
@@ -29,6 +33,10 @@ export interface PaymentFailedEvent {
   totalAmount: string;
   failureReason: string;
   failedAt: Date;
+  billerName?: string;
+  customerMobile?: string | null;
+  customerDeviceToken?: string | null;
+  customerEmail?: string | null;
 }
 
 export interface ReconciliationPaymentConfirmedEvent {

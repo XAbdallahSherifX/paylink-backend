@@ -7,9 +7,9 @@ import {
   SMS_PROVIDER,
 } from './ports/notification-provider.port.js';
 import {
-  StubPushNotificationProvider,
-  StubSmsNotificationProvider,
-} from './providers/stub-notification.providers.js';
+  LogPushNotificationProvider,
+  LogSmsNotificationProvider,
+} from './providers/log-notification.providers.js';
 import {
   DrizzleNotificationRepository,
   NotificationRepository,
@@ -23,11 +23,11 @@ import {
     },
     {
       provide: SMS_PROVIDER,
-      useClass: StubSmsNotificationProvider,
+      useClass: LogSmsNotificationProvider,
     },
     {
       provide: PUSH_PROVIDER,
-      useClass: StubPushNotificationProvider,
+      useClass: LogPushNotificationProvider,
     },
     NotificationsService,
     PaymentEventsListener,

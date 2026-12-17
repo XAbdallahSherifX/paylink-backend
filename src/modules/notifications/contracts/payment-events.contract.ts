@@ -12,18 +12,9 @@ export {
 
 export type NotificationPaymentOutcome = 'Completed' | 'Failed';
 
-export interface PaymentCompletedNotificationEvent extends PaymentCompletedEvent {
-  readonly billerName?: string;
-  readonly customerMobile?: string | null;
-  readonly customerDeviceToken?: string | null;
-  readonly customerEmail?: string | null;
-}
+export type PaymentCompletedNotificationEvent = PaymentCompletedEvent;
 
 export interface PaymentFailedNotificationEvent extends PaymentFailedEvent {
-  readonly billerName?: string;
-  readonly customerMobile?: string | null;
-  readonly customerDeviceToken?: string | null;
-  readonly customerEmail?: string | null;
   readonly rawBillerXml?: string | null;
   readonly rawBillerErrorCode?: string | null;
   readonly providerErrorCode?: string | null;
