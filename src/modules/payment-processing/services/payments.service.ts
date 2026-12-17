@@ -4,10 +4,13 @@ import {
   GatewayTimeoutException,
   HttpException,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import type { AuthenticatedUser } from '../../../common/interfaces/authenticated-user.interface.js';
 import { addMoney, toMoney } from '../../../common/utils/money.util.js';
 import { BillerCatalogService } from '../../biller-catalog/biller-catalog.service.js';
 import { BillerServiceRepository } from '../../biller-catalog/repositories/biller-service.repository.js';
@@ -31,11 +34,28 @@ import {
   billInquiryDtoSchema,
   type BillInquiryDto,
 } from '../dto/bill-inquiry.dto.js';
+import type { CreatePaymentDto } from '../dto/create-payment.dto.js';
+import { PaymentExecutionService } from './payment-execution.service.js';
+import type { PaymentResultSummaryDto } from './payment-idempotency.service.js';
+import {
+  PaymentPreparationService,
+  type PaymentRejectionCode,
+} from './payment-preparation.service.js';
 
 export interface BillInquiryPreviewDto {
   readonly billAmount: string;
   readonly serviceFee: string;
   readonly totalAmount: string;
+}
+
+export interface PaymentSubmissionResponseDto extends PaymentResultSummaryDto {
+  readonly isDuplicateReplay: boolean;
+  readonly message: string;
+  readonly rejectionCode: PaymentRejectionCode | null;
+  readonly billerTransactionId: string | null;
+  readonly receiptNumber: string | null;
+  readonly nextRetryAt: string | null;
+  readonly scheduledRequeryOffsetsMinutes: readonly number[] | null;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -151,7 +171,91 @@ export class PaymentsService {
     private readonly billerServiceRepository: BillerServiceRepository,
     private readonly billerAdapterFactory: BillerAdapterFactory,
     private readonly feesService: FeesService,
+    @Optional()
+    private readonly paymentPreparationService?: PaymentPreparationService,
+    @Optional()
+    private readonly paymentExecutionService?: PaymentExecutionService,
   ) {}
+
+  /**
+   * Executes the end-to-end idempotent bill payment flow (FR-09, FR-10, FR-12,
+   * FR-13, FR-15, FR-16, FR-17) for authenticated Customers and Agents:
+   * 1. Pre-hold validation, idempotency deduplication, fee/commission snapshot,
+   *    fraud/limit checks, and atomic wallet hold (`PaymentPreparationService`).
+   * 2. Lock-free biller dispatch with strict 10-second timeout, `PaymentAttempt`
+   *    (`attemptNumber = 0`), atomic outcome settlement, and strictly
+   *    post-commit `PAYMENT_EVENTS` emission (`PaymentExecutionService`).
+   */
+  async pay(
+    actor: AuthenticatedUser,
+    dto: CreatePaymentDto,
+    now?: Date,
+  ): Promise<PaymentSubmissionResponseDto> {
+    if (!this.paymentPreparationService || !this.paymentExecutionService) {
+      throw new InternalServerErrorException(
+        'Payment submission pipeline is not configured',
+      );
+    }
+
+    const prepared = await this.paymentPreparationService.prepareAndHoldPayment(
+      actor,
+      dto,
+      now,
+    );
+
+    if (prepared.outcome === 'DuplicateReplay') {
+      return {
+        ...prepared.result,
+        isDuplicateReplay: true,
+        message:
+          'Duplicate request replayed; returning original payment result.',
+        rejectionCode: null,
+        billerTransactionId: null,
+        receiptNumber: null,
+        nextRetryAt: prepared.payment.nextRetryAt
+          ? prepared.payment.nextRetryAt.toISOString()
+          : null,
+        scheduledRequeryOffsetsMinutes: null,
+      };
+    }
+
+    if (prepared.outcome === 'Rejected') {
+      return {
+        ...prepared.result,
+        isDuplicateReplay: false,
+        message: prepared.reason,
+        rejectionCode: prepared.rejectionCode,
+        billerTransactionId: null,
+        receiptNumber: null,
+        nextRetryAt: null,
+        scheduledRequeryOffsetsMinutes: null,
+      };
+    }
+
+    const executed =
+      await this.paymentExecutionService.dispatchAndResolvePayment(
+        {
+          payment: prepared.payment,
+          billerId: prepared.biller.billerId,
+          fundingWalletId: prepared.fundingWalletId,
+          requestPayloadHash: prepared.requestPayloadHash,
+        },
+        now,
+      );
+
+    return {
+      ...executed.result,
+      isDuplicateReplay: false,
+      message: executed.message,
+      rejectionCode: null,
+      billerTransactionId: executed.billerTransactionId,
+      receiptNumber: executed.receiptNumber,
+      nextRetryAt: executed.nextRetryAt
+        ? executed.nextRetryAt.toISOString()
+        : null,
+      scheduledRequeryOffsetsMinutes: executed.scheduledRequeryOffsetsMinutes,
+    };
+  }
 
   /**
    * Executes a stateless, read-only live bill inquiry (FR-08) and computes
