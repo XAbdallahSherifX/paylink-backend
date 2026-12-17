@@ -2,6 +2,7 @@ import {
   AUTHENTICATION_MODULE_OPTIONS, JwtSigner, type AuthenticationModuleOptions,
 } from '@nestjs/authentication';
 import { type INestApplication, StandardSchemaValidationPipe } from '@nestjs/common';
+import { getDrizzleToken } from '@nestjs/drizzle';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
@@ -83,6 +84,7 @@ describe('Catalog & fees HTTP (e2e)', () => {
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(getDrizzleToken()).useValue({ transaction: async (fn: (tx: unknown) => unknown) => fn({}) })
       .overrideProvider(BillerRepository).useValue(fakeBillers)
       .overrideProvider(BillerServiceRepository).useValue(fakeServices)
       .overrideProvider(CatalogMetaRepository).useValue(fakeMeta)

@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { forwardRef, Module } from '@nestjs/common';
 import { AuditModule } from '../audit/audit.module.js';
 import { BillerCatalogModule } from '../biller-catalog/biller-catalog.module.js';
 import { PaymentProcessingModule } from '../payment-processing/payment-processing.module.js';
@@ -90,7 +90,11 @@ function createNetCoAdapterCreator(
 }
 
 @Module({
-  imports: [AuditModule, BillerCatalogModule, PaymentProcessingModule],
+  imports: [
+    AuditModule,
+    BillerCatalogModule,
+    forwardRef(() => PaymentProcessingModule),
+  ],
   controllers: [BillerCallbacksController],
   providers: [
     BillerAdapterRepository,

@@ -17,6 +17,7 @@ import {
 import { BillerCatalogModule } from './modules/biller-catalog/biller-catalog.module.js';
 import { BillerIntegrationModule } from './modules/biller-integration/biller-integration.module.js';
 import { FeesCommissionsModule } from './modules/fees-commissions/fees-commissions.module.js';
+import { FraudChecksModule } from './modules/fraud-checks/fraud-checks.module.js';
 import { NotificationsModule } from './modules/notifications/notifications.module.js';
 import { PaymentProcessingModule } from './modules/payment-processing/payment-processing.module.js';
 import { ReconciliationModule } from './modules/reconciliation/reconciliation.module.js';
@@ -37,6 +38,7 @@ import { ReconciliationModule } from './modules/reconciliation/reconciliation.mo
     AccountsWalletModule,
     BillerCatalogModule,
     FeesCommissionsModule,
+    FraudChecksModule,
     BillerIntegrationModule,
     PaymentProcessingModule,
     NotificationsModule,
