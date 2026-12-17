@@ -8,3 +8,4 @@ export * from './notifications.schema.js';
 export * from './reconciliation.schema.js';
 export * from './audit.schema.js';
 export * from './relations.js';
+export * from './fees.schema.js';

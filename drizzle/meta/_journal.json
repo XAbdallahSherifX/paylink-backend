@@ -22,6 +22,20 @@
       "when": 1797433577730,
       "tag": "0002_platform_fee_account_and_email_ci_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797465282731,
+      "tag": "0003_milky_magik",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797486160619,
+      "tag": "0004_sudden_black_cat",
+      "breakpoints": true
     }
   ]
 }
