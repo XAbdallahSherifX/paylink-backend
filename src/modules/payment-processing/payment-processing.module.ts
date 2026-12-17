@@ -1,4 +1,6 @@
 import { forwardRef, Module } from '@nestjs/common';
+import { AccountsWalletModule } from '../accounts-wallet/accounts-wallet.module.js';
+import { AuditModule } from '../audit/audit.module.js';
 import { BillerCatalogModule } from '../biller-catalog/biller-catalog.module.js';
 import { BillerIntegrationModule } from '../biller-integration/biller-integration.module.js';
 import { FeesCommissionsModule } from '../fees-commissions/fees-commissions.module.js';
@@ -7,11 +9,16 @@ import { PaymentsController } from './controllers/payments.controller.js';
 import { PaymentAttemptRepository } from './repositories/payment-attempt.repository.js';
 import { PaymentRepository } from './repositories/payment.repository.js';
 import { RefundRequestRepository } from './repositories/refund-request.repository.js';
+import { PaymentExecutionService } from './services/payment-execution.service.js';
+import { PaymentIdempotencyService } from './services/payment-idempotency.service.js';
+import { PaymentPreparationService } from './services/payment-preparation.service.js';
 import { PaymentsService } from './services/payments.service.js';
 import { PaymentStateMachine } from './state-machine/payment-state-machine.js';
 
 @Module({
   imports: [
+    AccountsWalletModule,
+    AuditModule,
     BillerCatalogModule,
     FeesCommissionsModule,
     forwardRef(() => FraudChecksModule),
@@ -23,6 +30,9 @@ import { PaymentStateMachine } from './state-machine/payment-state-machine.js';
     PaymentAttemptRepository,
     RefundRequestRepository,
     PaymentStateMachine,
+    PaymentIdempotencyService,
+    PaymentPreparationService,
+    PaymentExecutionService,
     PaymentsService,
   ],
   exports: [
@@ -30,6 +40,9 @@ import { PaymentStateMachine } from './state-machine/payment-state-machine.js';
     PaymentAttemptRepository,
     RefundRequestRepository,
     PaymentStateMachine,
+    PaymentIdempotencyService,
+    PaymentPreparationService,
+    PaymentExecutionService,
     PaymentsService,
   ],
 })
