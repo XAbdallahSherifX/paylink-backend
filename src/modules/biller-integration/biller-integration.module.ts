@@ -1,4 +1,7 @@
 import { Module } from '@nestjs/common';
+import { AuditModule } from '../audit/audit.module.js';
+import { BillerCatalogModule } from '../biller-catalog/biller-catalog.module.js';
+import { PaymentProcessingModule } from '../payment-processing/payment-processing.module.js';
 import { AquaCoAdapter } from './adapters/aquaco/aquaco.adapter.js';
 import { ElectroCoAdapter } from './adapters/electroco/electroco.adapter.js';
 import {
@@ -23,17 +26,27 @@ import {
   type TopUpNetConfig,
 } from './adapters/topupnet/topupnet.config.js';
 import {
+  REQUERY_CLOCK,
+  REQUERY_SCHEDULE_CONFIG,
+  loadRequeryScheduleConfig,
+} from './commands/requery-payment.config.js';
+import { RequeryPaymentCommand } from './commands/requery-payment.command.js';
+import {
   BILLER_ADAPTER_CREATORS,
   BILLER_CODE_ADAPTER_CREATORS,
 } from './constants/biller-integration.constants.js';
+import { BillerCallbacksController } from './controllers/biller-callbacks.controller.js';
 import { BillerAdapterFactory } from './factory/biller-adapter.factory.js';
+import { TopUpNetHmacGuard } from './guards/topupnet-hmac.guard.js';
 import { BillerHttpClientRegistry } from './http/biller-http-client.registry.js';
 import type {
   BillerAdapterCreator,
   BillerAdapterCreatorMap,
   BillerCodeAdapterCreatorMap,
 } from './interfaces/biller-adapter.interface.js';
+import { PAYMENT_FINALIZATION_PORT } from './interfaces/payment-finalization.port.js';
 import { BillerAdapterRepository } from './repositories/biller-adapter.repository.js';
+import { BillerCallbacksService } from './services/biller-callbacks.service.js';
 
 function createElectroCoAdapterCreator(
   config: ElectroCoConfig,
@@ -77,6 +90,8 @@ function createNetCoAdapterCreator(
 }
 
 @Module({
+  imports: [AuditModule, BillerCatalogModule, PaymentProcessingModule],
+  controllers: [BillerCallbacksController],
   providers: [
     BillerAdapterRepository,
     BillerHttpClientRegistry,
@@ -126,6 +141,21 @@ function createNetCoAdapterCreator(
       }),
     },
     BillerAdapterFactory,
+    {
+      provide: PAYMENT_FINALIZATION_PORT,
+      useValue: undefined,
+    },
+    {
+      provide: REQUERY_SCHEDULE_CONFIG,
+      useFactory: () => loadRequeryScheduleConfig(),
+    },
+    {
+      provide: REQUERY_CLOCK,
+      useValue: () => new Date(),
+    },
+    TopUpNetHmacGuard,
+    BillerCallbacksService,
+    RequeryPaymentCommand,
   ],
   exports: [
     BillerAdapterRepository,
@@ -136,6 +166,10 @@ function createNetCoAdapterCreator(
     NETCO_CONFIG,
     NETCO_BATCH_STORE,
     NetCoBatchService,
+    BillerCallbacksService,
+    REQUERY_SCHEDULE_CONFIG,
+    REQUERY_CLOCK,
+    RequeryPaymentCommand,
   ],
 })
 export class BillerIntegrationModule {}
