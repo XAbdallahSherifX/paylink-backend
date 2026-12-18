@@ -5,10 +5,15 @@ services:
       dockerfile: Dockerfile
     container_name: paylink-db-migrate
     restart: "no"
-    command: ["node", "dist/database/migrate.js"]
+    command: ["sh", "-c", "node dist/database/migrate.js && node dist/database/seed.js"]
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       DATABASE_URL: postgresql://${POSTGRES_USER:-paylink}:${POSTGRES_PASSWORD:-paylink_dev_pass}@postgres:5432/${POSTGRES_DB:-paylink_db}
+      ALLOW_DEMO_SEED: ${ALLOW_DEMO_SEED:-true}
+      SEED_DEMO_PASSWORD: ${SEED_DEMO_PASSWORD:-PayLink@2026!}
+      ELECTROCO_BASE_URL: ${ELECTROCO_BASE_URL:-http://mock-billers:4001}
+      AQUACO_BASE_URL: ${AQUACO_BASE_URL:-http://mock-billers:4002/soap}
+      TOPUPNET_BASE_URL: ${TOPUPNET_BASE_URL:-http://mock-billers:4003}
     depends_on:
       postgres:
         condition: service_healthy
