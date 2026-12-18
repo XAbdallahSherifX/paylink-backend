@@ -1,3 +1,4 @@
+
 name: PayLink CI
 
 on:
@@ -10,6 +11,10 @@ jobs:
   build-lint-test:
     name: Build, Lint & Test
     runs-on: ubuntu-latest
+
+    env:
+      NODE_ENV: test
+      JWT_SECRET: "test-only-secret-key-at-least-32-characters-long"
 
     steps:
       - name: Checkout repository
