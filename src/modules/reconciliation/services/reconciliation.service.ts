@@ -899,11 +899,12 @@ export class ReconciliationService {
     if (!this.auditService) {
       return;
     }
+    const actorFields = params.actor
+      ? { actorId: params.actor.userId, actorRole: params.actor.role }
+      : { actorId: null, actorRole: AUDIT_ACTOR_ROLES.System };
+
     await this.auditService.logAction({
-      actorId: params.actor ? params.actor.userId : null,
-      actorRole: params.actor
-        ? params.actor.role
-        : AUDIT_ACTOR_ROLES.System,
+      ...actorFields,
       actionType: AUDIT_ACTION_TYPES.ReconciliationResolution,
       targetEntity: params.targetEntity,
       targetId: params.targetId,
