@@ -1,0 +1,292 @@
+classDiagram
+    class Account {
+        +UUID id
+        +String email
+        +String phone
+        +String status
+        +block()
+        +unblock()
+    }
+    
+    class Customer {
+        +int verificationLevel
+        +String kycStatus
+    }
+    
+    class Agent {
+        +String agentCode
+        +Decimal commissionRate
+    }
+    
+    class SupportEmployee {
+        +String department
+    }
+    
+    class Admin {
+        +String role
+    }
+
+    class Wallet {
+        +UUID id
+        +UUID accountId
+        +Decimal availableBalance
+        +Decimal heldBalance
+        +holdFunds(Decimal amount)
+        +releaseHold(Decimal amount)
+        +debit(Decimal amount)
+        +credit(Decimal amount)
+    }
+
+    class LedgerEntry {
+        +UUID id
+        +UUID walletId
+        +Decimal amount
+        +String type
+        +UUID referenceId
+        +DateTime createdAt
+    }
+
+    class Biller {
+        +UUID id
+        +String name
+        +String code
+        +boolean isActive
+        +disable()
+    }
+
+    class BillerService {
+        +UUID id
+        +UUID billerId
+        +String name
+        +String type
+    }
+
+    class BillerServiceField {
+        +UUID id
+        +UUID serviceId
+        +String fieldName
+        +String fieldType
+        +boolean isRequired
+    }
+
+    class Payment {
+        +UUID id
+        +String idempotencyKey
+        +UUID walletId
+        +UUID serviceId
+        +Decimal amount
+        +PaymentStatus status
+        +DateTime createdAt
+        +initiate()
+        +holdFunds()
+        +sendToBiller()
+        +complete()
+        +fail()
+        +reject()
+        +refund()
+    }
+
+    class PaymentStatus {
+        <<enumeration>>
+        Initiated
+        FundsHeld
+        SentToBiller
+        Completed
+        Failed
+        Unknown
+        Rejected
+        Refunded
+    }
+
+    class FeeRule {
+        +UUID id
+        +UUID serviceId
+        +String calculationType
+        +Decimal value
+        +calculateFee(Decimal amount)
+    }
+
+    class Fee {
+        +UUID id
+        +UUID paymentId
+        +Decimal amount
+    }
+
+    class Commission {
+        +UUID id
+        +UUID paymentId
+        +UUID agentId
+        +Decimal amount
+    }
+
+    class Refund {
+        +UUID id
+        +UUID paymentId
+        +Decimal amount
+        +String status
+        +DateTime processedAt
+    }
+
+    class Notification {
+        +UUID id
+        +UUID accountId
+        +String type
+        +String message
+        +DateTime sentAt
+    }
+
+    class SettlementFile {
+        +UUID id
+        +UUID billerId
+        +DateTime fileDate
+        +Decimal totalAmount
+        +String status
+    }
+
+    class ReconciliationReport {
+        +UUID id
+        +DateTime reportDate
+        +Decimal totalProcessed
+        +Decimal totalFailed
+        +DateTime generatedAt
+    }
+
+    %% Inheritance
+    Account <|-- Customer
+    Account <|-- Agent
+    Account <|-- SupportEmployee
+    Account <|-- Admin
+
+    %% Relationships
+    Account "1" --> "1" Wallet : has
+    Wallet "1" *-- "0..*" LedgerEntry : records
+    Biller "1" *-- "1..*" BillerService : offers
+    BillerService "1" *-- "0..*" BillerServiceField : requires
+    
+    Payment "1" --> "1" Wallet : debits
+    Payment "1" --> "1" BillerService : pays
+    Payment "1" *-- "0..1" Fee : incurs
+    Payment "1" *-- "0..1" Commission : generates
+    Payment "1" *-- "0..1" Refund : triggers
+    Payment --> PaymentStatus : has
+    
+    Account "1" --> "0..*" Notification : receives
+    Biller "1" --> "0..*" SettlementFile : generates
+
+
+
+
+
+
+# Role
+You are an Expert Software Architect and Systems Analyst with deep experience in fintech, digital wallets, and UML modeling.
+
+# Context
+I am building "PayLink", a bill-payment and digital wallet backend system in Egypt (similar to Fawry or Vodafone Cash). The system allows customers and agents to pay utility bills (electricity, water, mobile, internet) from a digital wallet. 
+Key Actors in the system:
+1. Customer: Registers, tops up wallet, pays bills, views balance/history.
+2. Agent: Pays bills on behalf of customers and earns commissions.
+3. Support Employee: Searches payment history, blocks/unblocks accounts, approves refunds.
+4. Admin: Manages billers, services, fee rules, and limits.
+5. External Biller Systems: Mock servers (ElectroCo, AquaCo, TopUpNet, NetCo) that receive payment requests and send confirmations/settlement files.
+
+Core Use Cases to include:
+- Register and upgrade verification level
+- View wallet balance (available and held) and transaction history
+- Top-up wallet
+- Run bill inquiry and pay a bill (includes fraud checks, holding funds, and biller integration)
+- Request and process refunds for failed payments
+- Manage billers and services (Add, edit, disable)
+- Search payment history and block/unblock accounts
+- View daily reconciliation reports
+
+# Constraints
+1. The diagram must be written strictly in valid Mermaid.js syntax.
+2. Group related use cases logically (e.g., "Wallet Management", "Payment Processing", "Administration").
+3. Clearly show the relationship between Actors and Use Cases using standard Mermaid `-->` connections.
+4. Do not hallucinate features outside the provided context. Keep the diagram clean and readable (max 15-20 use cases).
+5. Use the `usecase` keyword or `()` shape for use cases, and `[]` or default shapes for actors.
+
+# Output Format
+1. A single, complete Mermaid.js code block containing the use case diagram.
+2. A brief bulleted list explaining the 5 main actors and their primary goals in this specific system.
+
+# Example
+Here is an example of the expected Mermaid syntax style:
+```mermaid
+usecase-beta
+actor User("User")
+actor Admin("Administrator")
+Login("Log in")
+ViewProfile("View profile")
+ManageUsers("Manage users")
+ViewReports("View reports")
+User --> Login
+User --> ViewProfile
+Admin --> ManageUsers
+Admin --> ViewReports
+
+
+
+
+
+usecase-beta
+actor Customer("Customer")
+actor Agent("Agent")
+actor Support("Support Employee")
+actor Admin("Admin")
+actor Biller("External Biller Systems")
+
+%% Group: Wallet & Account Management
+UC1("Register & Upgrade Verification")
+UC2("View Wallet Balance & History")
+UC3("Top-up Wallet")
+
+%% Group: Payment Processing
+UC4("Run Bill Inquiry")
+UC5("Pay Bill")
+UC6("Request Refund")
+
+%% Group: Support & Operations
+UC7("Search Payment History")
+UC8("Block/Unblock Account")
+UC9("Process Refund")
+
+%% Group: System Administration
+UC10("Manage Billers & Services")
+UC11("Manage Fee Rules & Limits")
+UC12("View Reconciliation Reports")
+
+%% Group: Biller Integration
+UC13("Receive Payment & Confirm")
+UC14("Send Settlement File")
+
+%% Customer Interactions
+Customer --> UC1
+Customer --> UC2
+Customer --> UC3
+Customer --> UC4
+Customer --> UC5
+Customer --> UC6
+
+%% Agent Interactions
+Agent --> UC1
+Agent --> UC2
+Agent --> UC3
+Agent --> UC4
+Agent --> UC5
+Agent --> UC6
+
+%% Support Employee Interactions
+Support --> UC7
+Support --> UC8
+Support --> UC9
+
+%% Admin Interactions
+Admin --> UC10
+Admin --> UC11
+Admin --> UC12
+
+%% External Biller Interactions
+Biller --> UC13
+Biller --> UC14
