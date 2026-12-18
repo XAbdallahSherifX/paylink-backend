@@ -7,6 +7,7 @@ import type {
   DrizzleTx,
 } from '../../../database/db.types.js';
 import {
+  billerServices,
   payments,
   type NewPayment,
   type Payment,
@@ -127,6 +128,28 @@ export class PaymentRepository {
           lte(payments.nextRetryAt, now),
         ),
       );
+  }
+
+  async findByBillerAndCairoDate(
+    billerId: string,
+    cairoDate: string,
+    tx?: DbExecutor,
+  ): Promise<Payment[]> {
+    const executor = tx ?? this.db;
+    const rows = await executor
+      .select({ payment: payments })
+      .from(payments)
+      .innerJoin(
+        billerServices,
+        eq(payments.serviceId, billerServices.serviceId),
+      )
+      .where(
+        and(
+          eq(billerServices.billerId, billerId),
+          sql`(${payments.createdAt} AT TIME ZONE 'Africa/Cairo')::date = ${cairoDate}::date`,
+        ),
+      );
+    return rows.map((row) => row.payment);
   }
 
   async save(payment: NewPayment, tx?: DbExecutor): Promise<Payment> {
