@@ -6,10 +6,12 @@ import {
   buildKafkaMicroserviceOptions,
   isKafkaEnabled,
 } from './common/messaging/kafka.config.js';
+import { setupSwagger } from './common/swagger/setup-swagger.js';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   app.useGlobalPipes(new StandardSchemaValidationPipe());
+  setupSwagger(app);
   app.enableShutdownHooks();
 
   if (isKafkaEnabled()) {

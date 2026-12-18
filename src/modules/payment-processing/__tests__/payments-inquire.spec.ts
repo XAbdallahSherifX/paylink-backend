@@ -8,10 +8,12 @@ import { AuthorizationModule } from '@nestjs/authorization';
 import {
   BadGatewayException,
   BadRequestException,
+  ForbiddenException,
   GatewayTimeoutException,
   NotFoundException,
   ServiceUnavailableException,
   StandardSchemaValidationPipe,
+  UnauthorizedException,
   UnprocessableEntityException,
   type INestApplication,
 } from '@nestjs/common';
@@ -179,6 +181,61 @@ describe('PaymentsService.inquire (FR-08 Bill Inquiry Preview)', () => {
         fixedNow,
       );
       expect(adapter.pay).not.toHaveBeenCalled();
+    });
+
+    it('rejects blocked or deleted accounts with 403/401 before calling biller adapter', async () => {
+      const userRepository = {
+        findById: vi
+          .fn()
+          .mockResolvedValueOnce({
+            userId: 'user-blocked',
+            role: Role.Customer,
+            isBlocked: true,
+            blockedUntil: null,
+          })
+          .mockResolvedValueOnce(null),
+      };
+      const guardedService = new PaymentsService(
+        billerCatalogService as unknown as BillerCatalogService,
+        billerServiceRepository as unknown as BillerServiceRepository,
+        billerAdapterFactory as unknown as BillerAdapterFactory,
+        feesService as unknown as FeesService,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        userRepository as never,
+      );
+
+      await expect(
+        guardedService.inquire(
+          {
+            billerId: BILLER_ID,
+            serviceId: SERVICE_ID,
+            customerIdentifier: 'MTR-1001',
+          },
+          fixedNow,
+          { userId: 'user-blocked', role: Role.Customer },
+        ),
+      ).rejects.toThrow(ForbiddenException);
+
+      await expect(
+        guardedService.inquire(
+          {
+            billerId: BILLER_ID,
+            serviceId: SERVICE_ID,
+            customerIdentifier: 'MTR-1001',
+          },
+          fixedNow,
+          { userId: 'user-missing', role: Role.Customer },
+        ),
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(adapter.inquire).not.toHaveBeenCalled();
     });
 
     it('returns 0.00 serviceFee and totalAmount equal to billAmount during an active promotion', async () => {
@@ -764,11 +821,15 @@ describe('POST /payments/inquire HTTP & Module Integration', () => {
       });
     }
 
-    expect(mockPaymentsService.inquire).toHaveBeenCalledWith({
-      billerId: BILLER_ID,
-      serviceId: SERVICE_ID,
-      customerIdentifier: 'MTR-1001',
-    });
+    expect(mockPaymentsService.inquire).toHaveBeenCalledWith(
+      {
+        billerId: BILLER_ID,
+        serviceId: SERVICE_ID,
+        customerIdentifier: 'MTR-1001',
+      },
+      undefined,
+      expect.objectContaining({ role: Role.Agent }),
+    );
   });
 
   it('compiles PaymentProcessingModule with circular BillerIntegrationModule via forwardRef', async () => {

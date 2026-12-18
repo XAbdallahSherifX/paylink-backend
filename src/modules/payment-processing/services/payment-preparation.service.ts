@@ -43,6 +43,7 @@ import {
 } from '../dto/create-payment.dto.js';
 import { PaymentRepository } from '../repositories/payment.repository.js';
 import { PaymentStateMachine } from '../state-machine/payment-state-machine.js';
+import { validateCustomerIdentifierAgainstSchema } from '../utils/customer-identifier.util.js';
 import {
   PaymentIdempotencyService,
   toPaymentResultSummary,
@@ -86,10 +87,6 @@ function generatePaymentReference(now: Date): string {
   const cairoDateCompact = toCairoCalendarDate(now).replace(/-/g, '');
   const randomSuffix = randomBytes(4).toString('hex').toUpperCase();
   return `PAY-${cairoDateCompact}-${randomSuffix}`;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 @Injectable()
@@ -189,14 +186,10 @@ export class PaymentPreparationService {
         'Selected service is currently disabled and unavailable for payment',
       );
     }
-    if (
-      !isPlainRecord(service.requiredFieldsSchema) ||
-      Object.keys(service.requiredFieldsSchema).length === 0
-    ) {
-      throw new BadRequestException(
-        'Service required input fields are not configured',
-      );
-    }
+    validateCustomerIdentifierAgainstSchema(
+      service.requiredFieldsSchema,
+      validated.customerIdentifier,
+    );
 
     const serviceLimits = await this.billerCatalogService.getServiceLimits(
       service.serviceId,

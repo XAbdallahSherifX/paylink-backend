@@ -318,9 +318,8 @@ describe('AquaCoAdapter (SOAP-Style XML over HTTP — Hard Case 3)', () => {
       });
 
       expect(await adapter.requery('PAY-AQ-R3')).toMatchObject({
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference: 'PAY-AQ-R3',
-        billerTransactionId: null,
         canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
         rawBillerErrorCode: 'ERR_PAYMENT_NOT_FOUND',
       });
@@ -629,6 +628,74 @@ describe('AquaCoAdapter (SOAP-Style XML over HTTP — Hard Case 3)', () => {
 
       client.destroy();
     });
+
+    it('maps HTTP 401 and 403 authentication/authorization failures to TechnicalError across inquire, pay, and requery (never Refused)', async () => {
+      const responses: BillerHttpTransportResponse[] = [
+        {
+          statusCode: 401,
+          headers: { 'content-type': 'text/xml' },
+          body: '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>soap:Client</faultcode><faultstring>Invalid credentials</faultstring></soap:Fault></soap:Body></soap:Envelope>',
+        },
+        {
+          statusCode: 403,
+          headers: { 'content-type': 'text/xml' },
+          body: '',
+        },
+        {
+          statusCode: 401,
+          headers: { 'content-type': 'text/xml' },
+          body: '',
+        },
+      ];
+      let idx = 0;
+      const { transport } = createSoapMockTransport(() => responses[idx++]!);
+      const client = new BillerHttpClient(
+        'biller-aquaco',
+        'http://aquaco.local/soap/billing',
+        { transport },
+      );
+      const adapter = new AquaCoAdapter({
+        billerId: 'biller-aquaco',
+        httpClient: client,
+      });
+
+      const inq = await adapter.inquire({
+        billerId: 'biller-aquaco',
+        serviceId: 'svc-water',
+        customerIdentifier: 'WTR-204060',
+      });
+      expect(inq).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        httpStatus: 401,
+      });
+
+      const payRes = await adapter.pay({
+        paymentReference: 'PAY-AQ-403',
+        idempotencyKey: 'idem-aq-403',
+        billerId: 'biller-aquaco',
+        serviceId: 'svc-water',
+        customerIdentifier: 'WTR-204060',
+        amount: '320.50',
+        currency: 'EGP',
+      });
+      expect(payRes).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        rawBillerErrorCode: 'HTTP_403',
+        httpStatus: 403,
+      });
+
+      const reqRes = await adapter.requery('PAY-AQ-401');
+      expect(reqRes).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        rawBillerErrorCode: 'HTTP_401',
+        httpStatus: 401,
+      });
+
+      client.destroy();
+    });
   });
 
   describe('NestJS DI & BillerAdapterFactory integration', () => {
@@ -655,10 +722,16 @@ describe('AquaCoAdapter (SOAP-Style XML over HTTP — Hard Case 3)', () => {
         .compile();
 
       const repo = moduleRef.get(BillerAdapterRepository);
-      vi.spyOn(repo, 'findByBillerId').mockResolvedValueOnce(adapterRow);
+      vi.spyOn(repo, 'findByBillerIdWithCode').mockResolvedValueOnce({
+        ...adapterRow,
+        billerCode: 'AquaCo',
+        billerName: 'AquaCo',
+        billerIsActive: true,
+      });
       vi.spyOn(repo, 'findByBillerCode').mockResolvedValueOnce({
         ...adapterRow,
         billerCode: 'AquaCo',
+        billerName: 'AquaCo',
         billerIsActive: true,
       });
 

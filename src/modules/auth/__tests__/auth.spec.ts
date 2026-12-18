@@ -4,14 +4,14 @@ import {
 } from '@nestjs/authentication';
 import type { ExecutionContext } from '@nestjs/common';
 import { vi } from 'vitest';
-import { Role } from '../../common/enums/role.enum.js';
-import type { AuthenticatedUser } from '../../common/interfaces/authenticated-user.interface.js';
+import { Role } from '../../../common/enums/role.enum.js';
+import type { AuthenticatedUser } from '../../../common/interfaces/authenticated-user.interface.js';
 import {
   buildAuthenticationOptions,
   getHttpUser,
-} from './config/auth.config.js';
-import { RolePolicy } from './policies/role.policy.js';
-import { JwtAuthProvider } from './providers/jwt-auth.provider.js';
+} from '../config/auth.config.js';
+import { RolePolicy } from '../policies/role.policy.js';
+import { JwtAuthProvider } from '../providers/jwt-auth.provider.js';
 
 class TestJwtAuthProvider extends JwtAuthProvider {
   public runValidate(claims: JwtClaims): AuthenticatedUser | null {
@@ -74,12 +74,19 @@ describe('AuthModule & RBAC', () => {
       process.env = { ...originalEnv };
     });
 
-    it('throws when JWT_SECRET is missing or blank', () => {
+    it('throws when JWT_SECRET is missing, blank, shorter than 32 chars, or uses the .env.example placeholder in production', () => {
       delete process.env.JWT_SECRET;
       expect(() => buildAuthenticationOptions()).toThrow(/JWT_SECRET/);
 
       process.env.JWT_SECRET = '   ';
       expect(() => buildAuthenticationOptions()).toThrow(/JWT_SECRET/);
+
+      process.env.JWT_SECRET = 'too-short-secret-under-32';
+      expect(() => buildAuthenticationOptions()).toThrow(/32 characters/);
+
+      process.env.NODE_ENV = 'production';
+      process.env.JWT_SECRET = 'Pxb2V3eB2gyRBwyF1h4+2FExMmFxtDo4mExkZnsR+Xc=';
+      expect(() => buildAuthenticationOptions()).toThrow(/placeholder/);
     });
 
     it('builds accessToken options from env with defaults', () => {
@@ -185,6 +192,80 @@ describe('AuthModule & RBAC', () => {
           role: 'SuperAdmin',
         }),
       ).toBeNull();
+    });
+
+    it('revalidates live DB actor state: returns null for deleted user, updates live role, blocks staff, and allows blocked Customer read-only auth', async () => {
+      const registry = { registerProvider: vi.fn() } as unknown as AuthenticationRegistry;
+      const findById = vi.fn();
+      const provider = new TestJwtAuthProvider(registry, { findById } as never);
+
+      const superAuth = vi
+        .spyOn(
+          Object.getPrototypeOf(JwtAuthProvider.prototype),
+          'authenticate',
+        );
+
+      const ctx = { getType: () => 'http' } as unknown as ExecutionContext;
+
+      // 1. Deleted user -> null (triggers 401)
+      superAuth.mockResolvedValueOnce({
+        user: { userId: 'u-del', role: Role.Admin },
+        session: { sub: 'u-del', role: Role.Admin },
+      });
+      findById.mockResolvedValueOnce(null);
+      await expect(provider.authenticate(ctx)).resolves.toBeNull();
+
+      // 2. Live role demotion updates AuthenticatedUser role
+      superAuth.mockResolvedValueOnce({
+        user: { userId: 'u-demote', role: Role.Admin },
+        session: { sub: 'u-demote', role: Role.Admin },
+      });
+      findById.mockResolvedValueOnce({
+        userId: 'u-demote',
+        role: Role.Customer,
+        email: 'demoted@paylink.eg',
+        phoneNumber: '+201000000001',
+        isBlocked: false,
+        blockedUntil: null,
+      });
+      const demoted = await provider.authenticate(ctx);
+      expect(demoted?.user.role).toBe(Role.Customer);
+
+      // 3. Blocked Admin / Support -> throws ForbiddenException (403)
+      superAuth.mockResolvedValueOnce({
+        user: { userId: 'u-staff', role: Role.Support },
+        session: { sub: 'u-staff', role: Role.Support },
+      });
+      findById.mockResolvedValueOnce({
+        userId: 'u-staff',
+        role: Role.Support,
+        email: 'staff@paylink.eg',
+        phoneNumber: '+201000000002',
+        isBlocked: true,
+        blockedUntil: null,
+      });
+      await expect(provider.authenticate(ctx)).rejects.toThrow(
+        /Staff account is blocked/,
+      );
+
+      // 4. Blocked Customer -> still authenticates for US-21a read-only profile/balance/history
+      superAuth.mockResolvedValueOnce({
+        user: { userId: 'u-cust', role: Role.Customer },
+        session: { sub: 'u-cust', role: Role.Customer },
+      });
+      findById.mockResolvedValueOnce({
+        userId: 'u-cust',
+        role: Role.Customer,
+        email: 'cust@paylink.eg',
+        phoneNumber: '+201000000003',
+        isBlocked: true,
+        blockedUntil: null,
+      });
+      const blockedCust = await provider.authenticate(ctx);
+      expect(blockedCust?.user.userId).toBe('u-cust');
+      expect(blockedCust?.user.role).toBe(Role.Customer);
+
+      superAuth.mockRestore();
     });
   });
 });

@@ -192,4 +192,44 @@ describe('LedgerEntryRepository extensions (unit)', () => {
     ).resolves.toBe(7);
     expect(dbExecuteFn).not.toHaveBeenCalled();
   });
+
+  it('findUnifiedHistoryByWalletId queries Commission total_amount from ABS(le.amount) rather than full payment total_amount', async () => {
+    const executeFn = vi.fn().mockResolvedValue({
+      rows: [
+        {
+          record_type: 'LedgerEntry',
+          entry_id: '00000000-0000-4000-8000-000000000202',
+          trigger_id: '00000000-0000-4000-8000-000000000303',
+          reference_code: 'PAY-20261218-0003',
+          transaction_type: 'Commission',
+          ledger_amount: '1.00',
+          biller_name: 'ElectroCo',
+          bill_amount: '350.00',
+          service_fee: '2.50',
+          total_amount: '1.00',
+          status: 'Completed',
+          failure_reason: null,
+          source_type: null,
+          created_at: new Date('2026-12-18T10:00:00.000Z'),
+        },
+      ],
+    });
+
+    const repo = new LedgerEntryRepository({
+      execute: executeFn,
+    } as unknown as DrizzleDb);
+
+    const items = await repo.findUnifiedHistoryByWalletId(walletId, userId);
+
+    expect(items[0]).toMatchObject({
+      transactionType: 'Commission',
+      ledgerAmount: '1.00',
+      totalAmount: '1.00',
+      billAmount: '350.00',
+      serviceFee: '2.50',
+    });
+    const sqlArg = executeFn.mock.calls[0][0] as { queryChunks?: unknown[] };
+    const sqlText = JSON.stringify(sqlArg);
+    expect(sqlText).toContain("WHEN le.entry_type = 'Commission' THEN ABS(le.amount)");
+  });
 });

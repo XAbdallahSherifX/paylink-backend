@@ -517,10 +517,16 @@ describe('NetCoAdapter (Daily Batch CSV File — Internet Bills)', () => {
         .compile();
 
       const repo = moduleRef.get(BillerAdapterRepository);
-      vi.spyOn(repo, 'findByBillerId').mockResolvedValueOnce(adapterRow);
+      vi.spyOn(repo, 'findByBillerIdWithCode').mockResolvedValueOnce({
+        ...adapterRow,
+        billerCode: 'NetCo',
+        billerName: 'NetCo',
+        billerIsActive: true,
+      });
       vi.spyOn(repo, 'findByBillerCode').mockResolvedValueOnce({
         ...adapterRow,
         billerCode: 'NetCo',
+        billerName: 'NetCo',
         billerIsActive: true,
       });
 

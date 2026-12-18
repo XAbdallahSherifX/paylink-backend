@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { InjectDrizzle } from '@nestjs/drizzle';
 import {
+  ForbiddenException,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -16,6 +17,7 @@ import {
   AUDIT_TARGET_ENTITIES,
 } from '../../audit/constants/audit.constants.js';
 import type { IAppendOnlyAuditService } from '../../audit/interfaces/audit-service.interface.js';
+import { BillerServiceRepository } from '../../biller-catalog/repositories/biller-service.repository.js';
 import { PaymentAttemptRepository } from '../../payment-processing/repositories/payment-attempt.repository.js';
 import { PaymentRepository } from '../../payment-processing/repositories/payment.repository.js';
 import { TOPUPNET_ERROR_MAPPER } from '../adapters/topupnet/topupnet.error-mapper.js';
@@ -27,6 +29,7 @@ import {
   PAYMENT_FINALIZATION_PORT,
   type IPaymentFinalizationPort,
 } from '../interfaces/payment-finalization.port.js';
+import { BillerAdapterRepository } from '../repositories/biller-adapter.repository.js';
 
 export const ASYNC_CALLBACK_EXCHANGE_TYPE = 'AsyncCallback' as const;
 
@@ -104,6 +107,10 @@ export class BillerCallbacksService {
     @Optional()
     @Inject(AUDIT_SERVICE)
     private readonly auditService?: IAppendOnlyAuditService,
+    @Optional()
+    private readonly billerServiceRepository?: BillerServiceRepository,
+    @Optional()
+    private readonly billerAdapterRepository?: BillerAdapterRepository,
   ) {}
 
   async processTopUpNetCallback(
@@ -111,18 +118,25 @@ export class BillerCallbacksService {
     rawBody: string | Buffer,
   ): Promise<TopUpNetCallbackAckDto> {
     const lockKey = dto.paymentReference.trim().toLowerCase();
-    return this.withReferenceLock(lockKey, () =>
-      this.executeInTransaction((tx) =>
-        this.processLockedCallback(dto, rawBody, tx),
-      ),
+    const { ack, publishPostCommitEvent } = await this.withReferenceLock(
+      lockKey,
+      () =>
+        this.executeInTransaction((tx) =>
+          this.processLockedCallback(dto, rawBody, tx),
+        ),
     );
+    publishPostCommitEvent?.();
+    return ack;
   }
 
   private async processLockedCallback(
     dto: TopUpNetCallbackDto,
     rawBody: string | Buffer,
     tx?: DbExecutor,
-  ): Promise<TopUpNetCallbackAckDto> {
+  ): Promise<{
+    readonly ack: TopUpNetCallbackAckDto;
+    readonly publishPostCommitEvent?: () => void;
+  }> {
     const found = await this.paymentRepository.findByReference(
       dto.paymentReference,
       tx,
@@ -142,8 +156,12 @@ export class BillerCallbacksService {
           )) ?? found)
         : found;
 
+    await this.assertTopUpNetOwnership(payment, tx);
+
     if (!ACTIONABLE_PAYMENT_STATUSES.has(payment.status)) {
-      return this.handleNonActionableCallback(payment, dto, tx);
+      return {
+        ack: await this.handleNonActionableCallback(payment, dto, tx),
+      };
     }
 
     if (!this.paymentFinalizationPort) {
@@ -153,20 +171,44 @@ export class BillerCallbacksService {
     }
 
     const now = new Date();
-    const existingAttempts =
-      await this.paymentAttemptRepository.findByPaymentId(
-        payment.paymentId,
-        tx,
-      );
-    const maxAttemptNumber = existingAttempts.reduce(
-      (max, attempt) => Math.max(max, attempt.attemptNumber),
-      0,
-    );
-    const attemptNumber = maxAttemptNumber + 1;
     const requestPayloadHash = computeAsyncCallbackPayloadHash(rawBody);
     const billerTransactionId = dto.billerTransactionId ?? null;
 
     if (dto.result === 'success') {
+      const finalization =
+        await this.paymentFinalizationPort.finalizeConfirmedPayment(
+          {
+            payment,
+            paymentReference: payment.paymentReference,
+            billerTransactionId,
+            exchangeType: ASYNC_CALLBACK_EXCHANGE_TYPE,
+            confirmedAt: now,
+            deferEventPublish: true,
+          },
+          tx,
+        );
+
+      if (finalization.alreadyFinalized) {
+        return {
+          ack: await this.handleNonActionableCallback(
+            { ...payment, status: finalization.paymentStatus },
+            dto,
+            tx,
+          ),
+        };
+      }
+
+      const existingAttempts =
+        await this.paymentAttemptRepository.findByPaymentId(
+          payment.paymentId,
+          tx,
+        );
+      const attemptNumber =
+        existingAttempts.reduce(
+          (max, attempt) => Math.max(max, attempt.attemptNumber),
+          0,
+        ) + 1;
+
       await this.paymentAttemptRepository.save(
         {
           paymentId: payment.paymentId,
@@ -180,41 +222,61 @@ export class BillerCallbacksService {
         tx,
       );
 
-      const finalization =
-        await this.paymentFinalizationPort.finalizeConfirmedPayment(
-          {
-            payment,
-            paymentReference: payment.paymentReference,
-            billerTransactionId,
-            exchangeType: ASYNC_CALLBACK_EXCHANGE_TYPE,
-            confirmedAt: now,
-          },
-          tx,
-        );
-
-      if (finalization.alreadyFinalized) {
-        return this.handleNonActionableCallback(
-          { ...payment, status: finalization.paymentStatus },
-          dto,
-          tx,
-        );
-      }
-
       this.logger.log(
         `Processed TopUpNet AsyncCallback (success) for ${payment.paymentReference} -> ${finalization.paymentStatus} (attempt #${attemptNumber})`,
       );
 
       return {
-        status: 'Processed',
-        paymentReference: payment.paymentReference,
-        paymentStatus: finalization.paymentStatus,
-        outcome: 'Confirmed',
-        attemptNumber,
-        billerTransactionId,
+        ack: {
+          status: 'Processed',
+          paymentReference: payment.paymentReference,
+          paymentStatus: finalization.paymentStatus,
+          outcome: 'Confirmed',
+          attemptNumber,
+          billerTransactionId,
+        },
+        publishPostCommitEvent: finalization.publishPostCommitEvent,
       };
     }
 
     const mappedError = TOPUPNET_ERROR_MAPPER.map(dto.errorCode);
+    const finalization =
+      await this.paymentFinalizationPort.finalizeFailedPayment(
+        {
+          payment,
+          paymentReference: payment.paymentReference,
+          billerTransactionId,
+          canonicalErrorCode: mappedError.canonicalCode,
+          customerSafeReason: mappedError.customerSafeReason,
+          rawBillerErrorCode: mappedError.rawBillerErrorCode,
+          exchangeType: ASYNC_CALLBACK_EXCHANGE_TYPE,
+          failedAt: now,
+          deferEventPublish: true,
+        },
+        tx,
+      );
+
+    if (finalization.alreadyFinalized) {
+      return {
+        ack: await this.handleNonActionableCallback(
+          { ...payment, status: finalization.paymentStatus },
+          dto,
+          tx,
+        ),
+      };
+    }
+
+    const existingAttempts =
+      await this.paymentAttemptRepository.findByPaymentId(
+        payment.paymentId,
+        tx,
+      );
+    const attemptNumber =
+      existingAttempts.reduce(
+        (max, attempt) => Math.max(max, attempt.attemptNumber),
+        0,
+      ) + 1;
+
     await this.paymentAttemptRepository.save(
       {
         paymentId: payment.paymentId,
@@ -228,41 +290,83 @@ export class BillerCallbacksService {
       tx,
     );
 
-    const finalization =
-      await this.paymentFinalizationPort.finalizeFailedPayment(
-        {
-          payment,
-          paymentReference: payment.paymentReference,
-          billerTransactionId,
-          canonicalErrorCode: mappedError.canonicalCode,
-          customerSafeReason: mappedError.customerSafeReason,
-          rawBillerErrorCode: mappedError.rawBillerErrorCode,
-          exchangeType: ASYNC_CALLBACK_EXCHANGE_TYPE,
-          failedAt: now,
-        },
-        tx,
-      );
-
-    if (finalization.alreadyFinalized) {
-      return this.handleNonActionableCallback(
-        { ...payment, status: finalization.paymentStatus },
-        dto,
-        tx,
-      );
-    }
-
     this.logger.log(
       `Processed TopUpNet AsyncCallback (failed) for ${payment.paymentReference} -> ${finalization.paymentStatus} (attempt #${attemptNumber}, rawErrorCode=${mappedError.rawBillerErrorCode ?? 'NONE'})`,
     );
 
     return {
-      status: 'Processed',
-      paymentReference: payment.paymentReference,
-      paymentStatus: finalization.paymentStatus,
-      outcome: 'Refused',
-      attemptNumber,
-      billerTransactionId,
+      ack: {
+        status: 'Processed',
+        paymentReference: payment.paymentReference,
+        paymentStatus: finalization.paymentStatus,
+        outcome: 'Refused',
+        attemptNumber,
+        billerTransactionId,
+      },
+      publishPostCommitEvent: finalization.publishPostCommitEvent,
     };
+  }
+
+  private async assertTopUpNetOwnership(
+    payment: Payment,
+    tx?: DbExecutor,
+  ): Promise<void> {
+    if (!this.billerServiceRepository || !this.billerAdapterRepository) {
+      return;
+    }
+
+    const service = await this.billerServiceRepository.findById(
+      payment.serviceId,
+      tx,
+    );
+    const adapter = service
+      ? typeof this.billerAdapterRepository.findByBillerIdWithCode === 'function'
+        ? await this.billerAdapterRepository.findByBillerIdWithCode(
+            service.billerId,
+            tx,
+          )
+        : await this.billerAdapterRepository.findByBillerId(
+            service.billerId,
+            tx,
+          )
+      : null;
+
+    const billerCode =
+      adapter && 'billerCode' in adapter && typeof adapter.billerCode === 'string'
+        ? adapter.billerCode.trim().toUpperCase()
+        : null;
+    const isTopUpNet =
+      adapter !== null &&
+      (adapter.adapterType === 'ASYNC_REST' || billerCode === 'TOPUPNET');
+
+    if (service && isTopUpNet) {
+      return;
+    }
+
+    const reason = `CallbackBillerMismatch: Rejected TopUpNet callback for payment ${payment.paymentReference} owned by non-TopUpNet biller`;
+    this.logger.warn(reason);
+
+    if (this.auditService) {
+      await this.auditService.logAction(
+        {
+          actorRole: AUDIT_ACTOR_ROLES.System,
+          actorId: null,
+          actionType: 'CallbackBillerMismatch',
+          targetEntity: AUDIT_TARGET_ENTITIES.Payment,
+          targetId: payment.paymentId,
+          reason,
+          newValue: {
+            expectedBiller: 'TopUpNet',
+            actualBillerId: service?.billerId ?? null,
+            actualAdapterType: adapter?.adapterType ?? null,
+            paymentReference: payment.paymentReference,
+          },
+        },
+        tx,
+      );
+    }
+
+    throw new ForbiddenException('Callback biller mismatch for payment reference');
   }
 
   private async handleNonActionableCallback(

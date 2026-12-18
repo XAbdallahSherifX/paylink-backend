@@ -7,14 +7,16 @@ import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { vi } from 'vitest';
-import { AppModule } from '../../app.module.js';
-import { Role } from '../../common/enums/role.enum.js';
-import { AuditService } from '../audit/audit.service.js';
-import { FeeRuleRepository } from '../fees-commissions/repositories/fee-rule.repository.js';
-import { PromotionRepository } from '../fees-commissions/repositories/promotion.repository.js';
-import { BillerServiceRepository } from './repositories/biller-service.repository.js';
-import { BillerRepository } from './repositories/biller.repository.js';
-import { CatalogMetaRepository } from './repositories/catalog-meta.repository.js';
+import { AppModule } from '../../../app.module.js';
+import { Role } from '../../../common/enums/role.enum.js';
+import type { User } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
+import { AuditService } from '../../audit/audit.service.js';
+import { FeeRuleRepository } from '../../fees-commissions/repositories/fee-rule.repository.js';
+import { PromotionRepository } from '../../fees-commissions/repositories/promotion.repository.js';
+import { BillerServiceRepository } from '../repositories/biller-service.repository.js';
+import { BillerRepository } from '../repositories/biller.repository.js';
+import { CatalogMetaRepository } from '../repositories/catalog-meta.repository.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const store = {
@@ -33,6 +35,11 @@ const fakeBillers = {
     all(store.billers).filter((b) => b.isActive)
       .map((b) => ({ ...b, services: all(store.services).filter((s) => s.billerId === b.billerId && s.isActive) }))
       .filter((b) => b.services.length > 0),
+  findAllWithServices: async () =>
+    all(store.billers).map((b) => ({
+      ...b,
+      services: all(store.services).filter((s) => s.billerId === b.billerId),
+    })),
   findById: async (id: string) => store.billers.get(id) ?? null,
   findByName: async (n: string) => all(store.billers).find((b) => b.name === n) ?? null,
   save: async (b: any) => upsertBy(store.billers, 'billerId', { createdAt: new Date(), ...b }),
@@ -73,6 +80,19 @@ const fakeMeta = {
 describe('Catalog & fees HTTP (e2e)', () => {
   let app: INestApplication;
   let adminToken: string, customerToken: string, agentToken: string;
+  const testUsers = new Map<string, User>();
+  const makeActiveUser = (userId: string, role: Role): User => ({
+    userId,
+    fullName: `${role} User`,
+    phoneNumber: '+201000000001',
+    email: `${role.toLowerCase()}@paylink.eg`,
+    passwordHash: 'hashed',
+    role,
+    verificationLevel: 'Verified',
+    isBlocked: false,
+    blockedUntil: null,
+    createdAt: new Date('2026-12-01T00:00:00.000Z'),
+  });
   const audit = { logAction: vi.fn().mockResolvedValue({}) };
   const bearer = (t: string) => ({ Authorization: `Bearer ${t}` });
   let billerId: string, serviceId: string;
@@ -90,6 +110,9 @@ describe('Catalog & fees HTTP (e2e)', () => {
       .overrideProvider(CatalogMetaRepository).useValue(fakeMeta)
       .overrideProvider(FeeRuleRepository).useValue(fakeRules)
       .overrideProvider(PromotionRepository).useValue(fakePromotions)
+      .overrideProvider(UserRepository).useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .overrideProvider(AuditService).useValue(audit)
       .compile();
     app = moduleRef.createNestApplication();
@@ -97,8 +120,11 @@ describe('Catalog & fees HTTP (e2e)', () => {
     await app.init();
 
     const o = moduleRef.get<AuthenticationModuleOptions>(AUTHENTICATION_MODULE_OPTIONS).accessToken!;
-    const sign = (role: Role) =>
-      new JwtSigner({ key: o.key, issuer: o.issuer, audience: o.audience, ttl: '15m' }).sign({ sub: randomUUID(), role });
+    const sign = (role: Role) => {
+      const sub = randomUUID();
+      testUsers.set(sub, makeActiveUser(sub, role));
+      return new JwtSigner({ key: o.key, issuer: o.issuer, audience: o.audience, ttl: '15m' }).sign({ sub, role });
+    };
     adminToken = sign(Role.Admin);
     customerToken = sign(Role.Customer);
     agentToken = sign(Role.Agent);
@@ -201,5 +227,28 @@ describe('Catalog & fees HTTP (e2e)', () => {
     await request(http).post(url).set(bearer(adminToken)).send({ ...p, startAt: '2026-03-10', endAt: '2026-03-20' }).expect(409); // touching = overlap
     await request(http).patch(`/admin/promotions/${created.body.promotionId}`).set(bearer(adminToken))
       .send({ endAt: '2026-02-01', reason: 'r' }).expect(400);
+  });
+
+  it('GET /admin/billers is Admin-only and returns inactive billers too', async () => {
+    const http = app.getHttpServer();
+    await request(http).get('/admin/billers').set(bearer(customerToken)).expect(403);
+    await request(http).get('/admin/billers').set(bearer(agentToken)).expect(403);
+
+    await request(http).post(`/admin/billers/${billerId}/disable`).set(bearer(adminToken)).send({ reason: 'Maintenance' }).expect(200);
+    const activeOnly = await request(http).get('/billers').set(bearer(customerToken)).expect(200);
+    expect(activeOnly.body.billers).toEqual([]);
+
+    const adminAll = await request(http).get('/admin/billers').set(bearer(adminToken)).expect(200);
+    expect(adminAll.body.billers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          billerId,
+          code: 'GASCO',
+          isActive: false,
+        }),
+      ]),
+    );
+
+    await request(http).post(`/admin/billers/${billerId}/enable`).set(bearer(adminToken)).send({ reason: 'Restored' }).expect(200);
   });
 });

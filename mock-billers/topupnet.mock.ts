@@ -69,11 +69,11 @@ function isTimeoutTrigger(
  * Lightweight TopUpNet async REST/JSON + HMAC-SHA256 callback emitter mock server.
  *
  * Deterministic triggers:
- * - Normal async payment (`+201001234567`): returns HTTP 202 `ACCEPTED`, then emits 1 valid HMAC-signed `CONFIRMED` callback.
+ * - Normal async payment (`+201001234567`): returns HTTP 202 `ACCEPTED`, then emits 1 valid HMAC-signed `{ paymentReference, result: 'success', billerTransactionId }` callback.
  * - Hard Case 6 duplicate callbacks (`+201000000006`, `*DUP_CALLBACK*`, `*DUPLICATE_CALLBACK*`, or `x-mock-scenario: duplicate-callback`):
- *   emits the identical HMAC-signed `CONFIRMED` callback twice.
+ *   emits the identical HMAC-signed `{ result: 'success' }` callback twice.
  * - Invalid signature callback (`*BAD_SIG*` or `x-mock-scenario: invalid-signature`): emits callback with forged HMAC signature.
- * - Async refusal callback (`+201000000500`, `*ASYNC_FAIL*`, or `x-mock-scenario: async-refuse`): emits HMAC-signed `REFUSED` callback.
+ * - Async refusal callback (`+201000000500`, `*ASYNC_FAIL*`, or `x-mock-scenario: async-refuse`): emits HMAC-signed `{ paymentReference, result: 'failed', billerTransactionId, errorCode }` callback.
  * - Lost/silent callback (`*NO_CALLBACK*` or `x-mock-scenario: no-callback`): skips callback while `GET /topups/:ref` resolves `DELIVERED`.
  * - Hard Case 2 12-second timeout (`+201000000012`, `*TIMEOUT*`, or `x-mock-scenario: timeout`).
  */
@@ -278,19 +278,14 @@ export async function createTopUpNetMockServer(
       const callbackPayload = isAsyncRefuse
         ? {
             paymentReference,
-            topupId,
-            status: 'REFUSED',
-            amount,
+            result: 'failed' as const,
+            billerTransactionId: topupId,
             errorCode: 'TUN_LINE_SUSPENDED',
-            processedAt: completedAt,
           }
         : {
             paymentReference,
-            topupId,
-            receiptNumber,
-            status: 'CONFIRMED',
-            amount,
-            completedAt,
+            result: 'success' as const,
+            billerTransactionId: topupId,
           };
 
       const callbackRawBody = JSON.stringify(callbackPayload);

@@ -23,6 +23,7 @@ import type {
   IAppendOnlyAuditService,
   ImmutableAuditLog,
 } from '../../audit/interfaces/audit-service.interface.js';
+import { BillerServiceRepository } from '../../biller-catalog/repositories/biller-service.repository.js';
 import { PaymentAttemptRepository } from '../../payment-processing/repositories/payment-attempt.repository.js';
 import { PaymentRepository } from '../../payment-processing/repositories/payment.repository.js';
 import { TopUpNetAdapter } from '../adapters/topupnet/topupnet.adapter.js';
@@ -225,7 +226,43 @@ describe('BillerCallbacksController (POST /callbacks/topupnet — FR-14)', () =>
       })
       .overrideProvider(BillerAdapterRepository)
       .useValue({
-        findByBillerId: vi.fn().mockResolvedValue(null),
+        findByBillerId: vi.fn(async (billerId: string) =>
+          billerId === '00000000-0000-4000-8000-000000000999'
+            ? {
+                adapterId: '00000000-0000-4000-8000-000000000998',
+                billerId,
+                adapterType: 'REST_JSON',
+                endpointUrl: 'http://electroco.local/v2',
+                isActive: true,
+                updatedAt: new Date(),
+              }
+            : null,
+        ),
+        findByBillerIdWithCode: vi.fn(async (billerId: string) =>
+          billerId === '00000000-0000-4000-8000-000000000999'
+            ? {
+                adapterId: '00000000-0000-4000-8000-000000000998',
+                billerId,
+                adapterType: 'REST_JSON',
+                endpointUrl: 'http://electroco.local/v2',
+                isActive: true,
+                updatedAt: new Date(),
+                billerCode: 'ElectroCo',
+                billerName: 'ElectroCo',
+                billerIsActive: true,
+              }
+            : {
+                adapterId: '00000000-0000-4000-8000-000000000901',
+                billerId: '00000000-0000-4000-8000-000000000902',
+                adapterType: 'ASYNC_REST',
+                endpointUrl: 'http://topupnet.local/api',
+                isActive: true,
+                updatedAt: new Date(),
+                billerCode: 'TopUpNet',
+                billerName: 'TopUpNet',
+                billerIsActive: true,
+              },
+        ),
         findByBillerCode: vi.fn().mockResolvedValue({
           adapterId: '00000000-0000-4000-8000-000000000901',
           billerId: '00000000-0000-4000-8000-000000000902',
@@ -234,8 +271,22 @@ describe('BillerCallbacksController (POST /callbacks/topupnet — FR-14)', () =>
           isActive: true,
           updatedAt: new Date(),
           billerCode: 'TopUpNet',
+          billerName: 'TopUpNet',
           billerIsActive: true,
         }),
+      })
+      .overrideProvider(BillerServiceRepository)
+      .useValue({
+        findById: vi.fn(async (serviceId: string) => ({
+          serviceId,
+          billerId:
+            serviceId === '00000000-0000-4000-8000-000000000999'
+              ? '00000000-0000-4000-8000-000000000999'
+              : '00000000-0000-4000-8000-000000000902',
+          serviceName: 'Mock Service',
+          requiredFieldsSchema: {},
+          isActive: true,
+        })),
       })
       .overrideProvider(PaymentRepository)
       .useValue({
@@ -687,6 +738,69 @@ describe('BillerCallbacksController (POST /callbacks/topupnet — FR-14)', () =>
       );
       expect(saveAttemptSpy).not.toHaveBeenCalled();
       expect(finalizeConfirmedSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects cross-biller spoofing with 403 Forbidden and CallbackBillerMismatch audit when payment belongs to ElectroCo', async () => {
+      seedPayment(
+        makePayment({
+          paymentId: '00000000-0000-4000-8000-000000000990',
+          paymentReference: 'PAY-ELECTRO-SPOOF-1',
+          serviceId: '00000000-0000-4000-8000-000000000999',
+          status: 'SentToBiller',
+        }),
+      );
+
+      const { raw, signature } = signBody({
+        paymentReference: 'PAY-ELECTRO-SPOOF-1',
+        result: 'success',
+        billerTransactionId: 'SPOOF-TXN-1',
+      });
+
+      await request(app.getHttpServer())
+        .post('/callbacks/topupnet')
+        .set('content-type', 'application/json')
+        .set('x-topupnet-signature', signature)
+        .send(raw)
+        .expect(403);
+
+      expect(finalizeConfirmedSpy).not.toHaveBeenCalled();
+      expect(saveAttemptSpy).not.toHaveBeenCalled();
+      expect(auditLogActionSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actionType: 'CallbackBillerMismatch',
+          targetEntity: AUDIT_TARGET_ENTITIES.Payment,
+          targetId: '00000000-0000-4000-8000-000000000990',
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('returns DuplicateIgnored without saving a spurious PaymentAttempt when finalizeConfirmedPayment reports alreadyFinalized', async () => {
+      seedPayment(makePayment({ status: 'SentToBiller' }));
+      finalizeConfirmedSpy.mockResolvedValueOnce({
+        paymentStatus: 'Completed',
+        alreadyFinalized: true,
+      });
+
+      const { raw, signature } = signBody({
+        paymentReference: 'PAY-20261217-0001',
+        result: 'success',
+        billerTransactionId: 'TUN-TXN-ALREADY',
+      });
+
+      const res = await request(app.getHttpServer())
+        .post('/callbacks/topupnet')
+        .set('content-type', 'application/json')
+        .set('x-topupnet-signature', signature)
+        .send(raw)
+        .expect(200);
+
+      expect(res.body).toEqual({
+        status: 'DuplicateIgnored',
+        paymentReference: 'PAY-20261217-0001',
+        paymentStatus: 'Completed',
+      });
+      expect(saveAttemptSpy).not.toHaveBeenCalled();
     });
   });
 });

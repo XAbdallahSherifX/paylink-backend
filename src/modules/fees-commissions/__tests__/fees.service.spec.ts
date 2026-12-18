@@ -2,9 +2,13 @@ import {
   BadRequestException, ConflictException, NotFoundException, UnprocessableEntityException,
 } from '@nestjs/common';
 import { vi } from 'vitest';
-import { Role } from '../../common/enums/role.enum.js';
-import type { Biller } from '../../database/schema/index.js';
-import { FeesService } from './fees.service.js';
+import { Role } from '../../../common/enums/role.enum.js';
+import type { Biller } from '../../../database/schema/index.js';
+import {
+  DEFAULT_AGENT_COMMISSION_RATE,
+  FeesService,
+  loadAgentCommissionRate,
+} from '../fees.service.js';
 
 const biller = { billerId: 'b-1', name: 'ElectroCo' } as Biller;
 const admin = { userId: '00000000-0000-4000-8000-000000000001', role: Role.Admin };
@@ -62,11 +66,29 @@ describe('FeesService', () => {
     });
   });
 
-  it('agent commission is 40% ROUND_HALF_UP', () => {
+  it('agent commission is 40% ROUND_HALF_UP and respects configured AGENT_COMMISSION_RATE', () => {
+    expect(loadAgentCommissionRate({})).toBe(DEFAULT_AGENT_COMMISSION_RATE);
+    expect(loadAgentCommissionRate({ AGENT_COMMISSION_RATE: '0.25' })).toBe('0.25');
+    for (const bad of ['-0.1', '1.01', 'abc']) {
+      expect(() =>
+        loadAgentCommissionRate({ AGENT_COMMISSION_RATE: bad }),
+      ).toThrow();
+    }
+
     const { service } = setup();
     expect(service.calculateAgentCommission('5.00')).toBe('2.00');
     expect(service.calculateAgentCommission('0.13')).toBe('0.05');
     expect(service.calculateAgentCommission('0.03')).toBe('0.01');
+
+    const customService = new FeesService(
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      '0.25',
+    );
+    expect(customService.calculateAgentCommission('10.00')).toBe('2.50');
   });
 
   describe('setFeeRule', () => {
@@ -133,6 +155,16 @@ describe('FeesService', () => {
       promotions.findOverlapping.mockResolvedValue({ promotionId: 'p-9' });
       await expect(service.updatePromotion('p-1', { endAt: new Date('2026-02-01'), reason: 'r' }, admin)).rejects.toBeInstanceOf(ConflictException);
       expect(promotions.findOverlapping).toHaveBeenCalledWith('b-1', existing.startAt, new Date('2026-02-01'), 'p-1', TX);
+    });
+    it('maps PostgreSQL 23505 / 23P01 constraint errors to ConflictException', async () => {
+      const { service, rules, promotions } = setup();
+      rules.upsert.mockRejectedValueOnce({ cause: { code: '23505' } });
+      await expect(
+        service.setFeeRule('b-1', { strategyType: 'FIXED', config: { fee: '2.00' }, reason: 'Concurrent fee' }, admin),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      promotions.save.mockRejectedValueOnce({ cause: { code: '23P01' } });
+      await expect(service.createPromotion('b-1', dto, admin)).rejects.toBeInstanceOf(ConflictException);
     });
   });
 });

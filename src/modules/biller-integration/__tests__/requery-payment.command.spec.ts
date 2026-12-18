@@ -421,12 +421,11 @@ describe('RequeryPaymentCommand (FR-13)', () => {
       });
       expect(requerySpy).not.toHaveBeenCalled();
 
-      // Attempt 1 at T + 1m: Biller returns live "no record yet" (PAYMENT_NOT_FOUND) -> INCONCLUSIVE (NO REFUND!)
+      // Attempt 1 at T + 1m: Biller returns explicit NotFound (404 / NoRecordYet) -> INCONCLUSIVE (NO REFUND!)
       currentTime = new Date(baseTimeoutAt.getTime() + 1 * MINUTE_MS);
       requerySpy.mockResolvedValueOnce({
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference: payment.paymentReference,
-        billerTransactionId: null,
         canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
         customerSafeReason:
           CANONICAL_ERROR_MESSAGES[
@@ -679,11 +678,131 @@ describe('RequeryPaymentCommand (FR-13)', () => {
 
       const results = await command.runScheduledSweep();
       expect(findDueRetriesSpy).toHaveBeenCalledTimes(1);
+      expect(resolveAdapterSpy).toHaveBeenCalledWith(
+        '00000000-0000-4000-8000-000000000099',
+        undefined,
+        { allowInactive: true },
+      );
       expect(results).toHaveLength(1);
       expect(results[0]).toMatchObject({
         status: 'Confirmed',
         paymentReference: 'PAY-SWEEP-2',
       });
+    });
+
+    it('guards against overlapping runScheduledSweep ticks, concurrent per-payment execution (AlreadyInFlight), and stale retry-slot advancement', async () => {
+      // 1. Overlapping execute() on the same paymentId returns AlreadyInFlight without a second adapter call
+      const pOverlap = makeUnknownPayment(baseTimeoutAt, {
+        paymentId: '00000000-0000-4000-8000-000000000801',
+        paymentReference: 'PAY-OVERLAP-1',
+      });
+      paymentStore.set(pOverlap.paymentId, pOverlap);
+
+      let releaseRequery!: (val: BillerRequeryResult) => void;
+      let notifyRequeryStarted!: () => void;
+      const requeryStarted = new Promise<void>((resolve) => {
+        notifyRequeryStarted = resolve;
+      });
+      requerySpy.mockImplementationOnce(
+        () =>
+          new Promise<BillerRequeryResult>((resolve) => {
+            releaseRequery = resolve;
+            notifyRequeryStarted();
+          }),
+      );
+
+      const firstPromise = command.execute(pOverlap.paymentId);
+      await requeryStarted;
+      const secondOutcome = await command.execute(pOverlap.paymentId);
+      expect(secondOutcome).toEqual({
+        status: 'AlreadyInFlight',
+        paymentId: pOverlap.paymentId,
+      });
+
+      releaseRequery({
+        status: BILLER_RESULT_STATUS.Confirmed,
+        paymentReference: pOverlap.paymentReference,
+        billerTransactionId: 'TXN-OVERLAP-1',
+        amount: '350.00',
+        currency: 'EGP',
+        confirmedAt: new Date(),
+      });
+      const firstOutcome = await firstPromise;
+      expect(firstOutcome.status).toBe('Confirmed');
+      expect(requerySpy).toHaveBeenCalledTimes(1);
+
+      // 2. Overlapping runScheduledSweep skips while first sweep is running
+      const pSweepHold = makeUnknownPayment(baseTimeoutAt, {
+        paymentId: '00000000-0000-4000-8000-000000000802',
+        paymentReference: 'PAY-SWEEP-HOLD',
+      });
+      paymentStore.set(pSweepHold.paymentId, pSweepHold);
+      let releaseSweepRequery!: (val: BillerRequeryResult) => void;
+      let notifySweepStarted!: () => void;
+      const sweepStarted = new Promise<void>((resolve) => {
+        notifySweepStarted = resolve;
+      });
+      requerySpy.mockImplementationOnce(
+        () =>
+          new Promise<BillerRequeryResult>((resolve) => {
+            releaseSweepRequery = resolve;
+            notifySweepStarted();
+          }),
+      );
+
+      const sweep1Promise = command.runScheduledSweep();
+      await sweepStarted;
+      const sweep2Results = await command.runScheduledSweep();
+      expect(sweep2Results).toEqual([]);
+
+      releaseSweepRequery({
+        status: BILLER_RESULT_STATUS.Confirmed,
+        paymentReference: pSweepHold.paymentReference,
+        billerTransactionId: 'TXN-SWEEP-HOLD',
+        amount: '350.00',
+        currency: 'EGP',
+        confirmedAt: new Date(),
+      });
+      const sweep1Results = await sweep1Promise;
+      expect(sweep1Results).toHaveLength(1);
+
+      // 3. Stale inconclusive worker detects retryCount already advanced under lock and does not double-consume slot
+      const pSlotRace = makeUnknownPayment(baseTimeoutAt, {
+        paymentId: '00000000-0000-4000-8000-000000000803',
+        paymentReference: 'PAY-SLOT-RACE',
+        retryCount: 0,
+      });
+      paymentStore.set(pSlotRace.paymentId, pSlotRace);
+      saveAttemptSpy.mockClear();
+
+      requerySpy.mockImplementationOnce(async () => {
+        // Another worker advanced retryCount from 0 -> 1 and nextRetryAt -> T + 5m while HTTP requery was in flight
+        paymentStore.set(pSlotRace.paymentId, {
+          ...pSlotRace,
+          retryCount: 1,
+          nextRetryAt: new Date(baseTimeoutAt.getTime() + 5 * MINUTE_MS),
+          version: 2,
+        });
+        return {
+          status: BILLER_RESULT_STATUS.Accepted,
+          paymentReference: pSlotRace.paymentReference,
+          billerTransactionId: null,
+          amount: '350.00',
+          currency: 'EGP',
+          acceptedAt: new Date(),
+        };
+      });
+
+      const slotRaceOutcome = await command.execute(pSlotRace.paymentId);
+      expect(slotRaceOutcome).toEqual({
+        status: 'NotDueYet',
+        paymentId: pSlotRace.paymentId,
+        paymentReference: pSlotRace.paymentReference,
+        paymentStatus: 'Unknown',
+        nextRetryAt: new Date(baseTimeoutAt.getTime() + 5 * MINUTE_MS),
+      });
+      expect(paymentStore.get(pSlotRace.paymentId)?.retryCount).toBe(1);
+      expect(saveAttemptSpy).not.toHaveBeenCalled();
     });
   });
 

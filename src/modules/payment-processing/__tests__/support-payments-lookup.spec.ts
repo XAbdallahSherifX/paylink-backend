@@ -28,9 +28,11 @@ import type {
   Notification,
   Payment,
   PaymentAttempt,
+  User,
   Wallet,
 } from '../../../database/schema/index.js';
 import { LedgerEntryRepository } from '../../accounts-wallet/repositories/ledger-entry.repository.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletRepository } from '../../accounts-wallet/repositories/wallet.repository.js';
 import { AuditService } from '../../audit/audit.service.js';
 import {
@@ -250,6 +252,23 @@ describe('GET /support/payments/:reference (FR-20 — Support Payment Lookup)', 
     findByUserId: vi.fn(),
   };
 
+  const testUsers = new Map<string, User>();
+
+  function makeActiveUser(userId: string, role: Role): User {
+    return {
+      userId,
+      fullName: `${role} User`,
+      phoneNumber: '+201000000001',
+      email: `${role.toLowerCase()}@paylink.eg`,
+      passwordHash: 'hashed',
+      role,
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    };
+  }
+
   const ledgerEntryRepository = {
     findByWalletAndTrigger: vi.fn(),
   };
@@ -288,6 +307,10 @@ describe('GET /support/payments/:reference (FR-20 — Support Payment Lookup)', 
       .useValue(paymentAttemptRepository)
       .overrideProvider(WalletRepository)
       .useValue(walletRepository)
+      .overrideProvider(UserRepository)
+      .useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .overrideProvider(LedgerEntryRepository)
       .useValue(ledgerEntryRepository)
       .overrideProvider(AuditLogRepository)
@@ -303,13 +326,15 @@ describe('GET /support/payments/:reference (FR-20 — Support Payment Lookup)', 
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    const sign = (sub: string, role: Role) =>
-      new JwtSigner({
+    const sign = (sub: string, role: Role) => {
+      testUsers.set(sub, makeActiveUser(sub, role));
+      return new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
       }).sign({ sub, role });
+    };
 
     supportToken = sign(SUPPORT_USER_ID, Role.Support);
     customerToken = sign(CUSTOMER_ID, Role.Customer);

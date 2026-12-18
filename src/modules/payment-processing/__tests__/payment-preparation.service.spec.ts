@@ -693,6 +693,31 @@ describe('PaymentPreparationService (Task 3: Pre-Hold, Snapshot & Atomic Hold)',
       expect(txLifecycle).toEqual([{ id: 1, status: 'rolledBack' }]);
       expect(walletsService.placeHold).not.toHaveBeenCalled();
     });
+
+    it('rejects customerIdentifier violating service.requiredFieldsSchema with 400 BadRequestException before placing a wallet hold', async () => {
+      billerServiceRepository.findById.mockResolvedValueOnce(
+        makeService({
+          requiredFieldsSchema: {
+            meterNumber: {
+              type: 'integer',
+              minLength: 6,
+              maxLength: 10,
+            },
+          },
+        }),
+      );
+
+      await expect(
+        service.prepareAndHoldPayment(
+          { userId: CUSTOMER_ID, role: Role.Customer },
+          makeDto({ customerIdentifier: 'ABC-12' }),
+          fixedNow,
+        ),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(paymentRepository.save).not.toHaveBeenCalled();
+      expect(walletsService.placeHold).not.toHaveBeenCalled();
+    });
   });
 
   describe('NestJS module registration', () => {

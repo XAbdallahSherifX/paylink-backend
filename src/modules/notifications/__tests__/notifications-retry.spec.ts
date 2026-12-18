@@ -8,7 +8,10 @@ import {
   type MockNotificationProvider,
 } from '../../../../test/helpers/notification-test-fixtures.js';
 import {
+  DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
   NOTIFICATION_MAX_RETRIES,
+  NOTIFICATION_RETRY_DELAYS_MINUTES_ENV_KEY,
+  loadNotificationRetryDelaysMs,
 } from '../constants/notifications.constants.js';
 import {
   NOTIFICATION_CHANNELS,
@@ -174,5 +177,24 @@ describe('NotificationsService retry worker (unit)', () => {
     expect(markDeliveredSpy).not.toHaveBeenCalled();
     expect(markRetrySpy).not.toHaveBeenCalled();
     expect(markUndeliveredSpy).not.toHaveBeenCalled();
+  });
+
+  it('R-7: loadNotificationRetryDelaysMs defaults to 1/5/15m and validates custom minute schedules', () => {
+    expect(loadNotificationRetryDelaysMs({})).toEqual(
+      DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
+    );
+    expect(
+      loadNotificationRetryDelaysMs({
+        [NOTIFICATION_RETRY_DELAYS_MINUTES_ENV_KEY]: '2, 10, 30',
+      }),
+    ).toEqual([120_000, 600_000, 1_800_000]);
+
+    for (const invalid of ['0,5', '-1,5', 'abc', ',']) {
+      expect(() =>
+        loadNotificationRetryDelaysMs({
+          [NOTIFICATION_RETRY_DELAYS_MINUTES_ENV_KEY]: invalid,
+        }),
+      ).toThrow();
+    }
   });
 });

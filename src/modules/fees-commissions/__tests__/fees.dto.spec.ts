@@ -1,4 +1,4 @@
-import { createPromotionSchema, feeRuleSchema, updatePromotionSchema } from './fees.dto.js';
+import { createPromotionSchema, feeRuleSchema, updatePromotionSchema } from '../dto/fees.dto.js';
 
 const rule = (config: object, strategyType = 'PERCENTAGE') => ({ strategyType, config, reason: 'r' });
 

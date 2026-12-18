@@ -11,8 +11,10 @@ import { vi } from 'vitest';
 import { Role } from '../../../common/enums/role.enum.js';
 import type { AuthenticatedUser } from '../../../common/interfaces/authenticated-user.interface.js';
 import type { DrizzleDb } from '../../../database/db.types.js';
+import type { User } from '../../../database/schema/index.js';
 import { AuthModule } from '../../auth/auth.module.js';
 import { getHttpUser } from '../../auth/config/auth.config.js';
+import { UserRepository } from '../repositories/user.repository.js';
 import { WalletsController } from '../controllers/wallets.controller.js';
 import type {
   AgentCashTopUpResponseDto,
@@ -30,7 +32,25 @@ const ADMIN_ID = '00000000-0000-4000-8000-000000000204';
 const WALLET_ID = '10000000-0000-4000-8000-000000000201';
 const TOPUP_ID = '20000000-0000-4000-8000-000000000201';
 
+const testUsers = new Map<string, User>();
+
+function makeActiveUser(userId: string, role: Role): User {
+  return {
+    userId,
+    fullName: `${role} User`,
+    phoneNumber: '+201000000001',
+    email: `${role.toLowerCase()}@paylink.eg`,
+    passwordHash: 'hashed',
+    role,
+    verificationLevel: 'Verified',
+    isBlocked: false,
+    blockedUntil: null,
+    createdAt: new Date('2026-12-01T00:00:00.000Z'),
+  };
+}
+
 function signToken(userId: string, role: Role): string {
+  testUsers.set(userId, makeActiveUser(userId, role));
   const signer = new JwtSigner({
     key: JWT_TEST_SECRET,
     issuer: 'paylink-api',
@@ -193,6 +213,10 @@ describe('WalletsController', () => {
             return {} as unknown as DrizzleDb;
           }
           return undefined;
+        })
+        .overrideProvider(UserRepository)
+        .useValue({
+          findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
         })
         .overrideProvider(WalletsService)
         .useValue({

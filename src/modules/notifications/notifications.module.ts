@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import {
-  DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
   NOTIFICATION_RETRY_DELAYS_MS,
+  loadNotificationRetryDelaysMs,
 } from './constants/notifications.constants.js';
 import { NotificationsRetryCron } from './cron/notifications-retry.cron.js';
 import { PaymentEventsListener } from './listeners/payment-events.listener.js';
@@ -36,7 +36,7 @@ import {
     },
     {
       provide: NOTIFICATION_RETRY_DELAYS_MS,
-      useValue: DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
+      useFactory: () => loadNotificationRetryDelaysMs(),
     },
     NotificationsService,
     NotificationsRetryCron,

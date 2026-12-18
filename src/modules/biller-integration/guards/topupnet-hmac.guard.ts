@@ -117,8 +117,11 @@ export class TopUpNetHmacGuard implements CanActivate, OnModuleDestroy {
 
   private async resolveTopUpNetAdapter(): Promise<TopUpNetAdapter> {
     try {
-      const resolved =
-        await this.billerAdapterFactory.resolveByBillerCode('TopUpNet');
+      const resolved = await this.billerAdapterFactory.resolveByBillerCode(
+        'TopUpNet',
+        undefined,
+        { allowInactive: true },
+      );
       if (resolved instanceof TopUpNetAdapter) {
         return resolved;
       }

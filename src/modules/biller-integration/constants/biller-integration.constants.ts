@@ -4,6 +4,12 @@
  */
 export const STRICT_BILLER_TIMEOUT_MS = 10_000;
 
+/**
+ * DI token for runtime-configured outbound biller timeout (`BILLER_TIMEOUT_MS`),
+ * bounded strictly within `1..10_000` ms.
+ */
+export const BILLER_TIMEOUT_MS = Symbol('BILLER_TIMEOUT_MS');
+
 export const CURRENCY_EGP = 'EGP' as const;
 
 /**

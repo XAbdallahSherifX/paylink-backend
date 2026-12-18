@@ -379,7 +379,7 @@ describe('AuthController', () => {
           passwordHash: await argon2.hash(password),
         });
         mockUserRepository.findByEmail.mockResolvedValueOnce(user);
-        mockUserRepository.findById.mockResolvedValueOnce(user);
+        mockUserRepository.findById.mockResolvedValue(user);
 
         const loginRes = await request(app.getHttpServer())
           .post('/auth/login')
@@ -428,7 +428,7 @@ describe('AuthController', () => {
       });
 
       mockUserRepository.findByEmail.mockResolvedValueOnce(loginUser);
-      mockUserRepository.findById.mockResolvedValueOnce(freshDbUser);
+      mockUserRepository.findById.mockResolvedValue(freshDbUser);
 
       vi.useFakeTimers({ toFake: ['Date'] });
       try {
@@ -463,7 +463,7 @@ describe('AuthController', () => {
           isBlocked: false,
           blockedUntil,
         });
-        mockUserRepository.findById.mockResolvedValueOnce(activeVelocityRawFalse);
+        mockUserRepository.findById.mockResolvedValue(activeVelocityRawFalse);
         const activeVelRes = await request(app.getHttpServer())
           .get('/auth/me')
           .set('Authorization', `Bearer ${loginRes.body.accessToken}`)
@@ -473,7 +473,7 @@ describe('AuthController', () => {
 
         // Expired velocity block with raw isBlocked=true normalizes to active (isBlocked=false, blockedUntil=null)
         vi.setSystemTime(new Date('2026-12-16T02:05:00.000Z'));
-        mockUserRepository.findById.mockResolvedValueOnce(freshDbUser);
+        mockUserRepository.findById.mockResolvedValue(freshDbUser);
         const expiredVelRes = await request(app.getHttpServer())
           .get('/auth/me')
           .set('Authorization', `Bearer ${loginRes.body.accessToken}`)

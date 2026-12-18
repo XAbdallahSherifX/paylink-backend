@@ -22,7 +22,9 @@ import type {
   BillerFeeRule,
   BillerService,
   Promotion,
+  User,
 } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
 import { BillerServiceRepository } from '../../biller-catalog/repositories/biller-service.repository.js';
 import { BillerRepository } from '../../biller-catalog/repositories/biller.repository.js';
@@ -31,6 +33,10 @@ import {
   type ServiceLimits,
 } from '../../biller-catalog/repositories/catalog-meta.repository.js';
 import { ElectroCoAdapter } from '../../biller-integration/adapters/electroco/electroco.adapter.js';
+import {
+  DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
+  DEFAULT_ELECTROCO_V2_CONFIG,
+} from '../../biller-integration/adapters/electroco/electroco.config.js';
 import { BillerAdapterFactory } from '../../biller-integration/factory/biller-adapter.factory.js';
 import { BillerAdapterRepository } from '../../biller-integration/repositories/biller-adapter.repository.js';
 import { FeeRuleRepository } from '../../fees-commissions/repositories/fee-rule.repository.js';
@@ -50,6 +56,22 @@ describe('POST /payments/inquire (e2e)', () => {
   const feeRulesStore = new Map<string, BillerFeeRule>();
   const promotionsStore = new Map<string, Promotion>();
   const adaptersStore = new Map<string, BillerAdapter>();
+  const testUsers = new Map<string, User>();
+
+  function makeActiveUser(userId: string, role: Role): User {
+    return {
+      userId,
+      fullName: `${role} User`,
+      phoneNumber: '+201000000001',
+      email: `${role.toLowerCase()}@paylink.eg`,
+      passwordHash: 'hashed',
+      role,
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    };
+  }
 
   let mockElectroCo: MockBillerServerHandle;
   let app: INestApplication;
@@ -113,6 +135,7 @@ describe('POST /payments/inquire (e2e)', () => {
   beforeAll(async () => {
     mockElectroCo = await createElectroCoMockServer({
       timeoutDelayMs: 1_500,
+      signingSecret: DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
     });
 
     billersStore.set(activeBillerId, {
@@ -185,6 +208,10 @@ describe('POST /payments/inquire (e2e)', () => {
       .useValue(inMemoryPromotionRepo)
       .overrideProvider(BillerAdapterRepository)
       .useValue(inMemoryAdapterRepo)
+      .overrideProvider(UserRepository)
+      .useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .compile();
 
     // Use real ElectroCoAdapter + real BillerHttpClient with a short timeout
@@ -196,6 +223,7 @@ describe('POST /payments/inquire (e2e)', () => {
         new ElectroCoAdapter({
           billerId: config.billerId,
           httpClient: getHttpClient({ timeoutMs: 250 }),
+          config: DEFAULT_ELECTROCO_V2_CONFIG,
         }),
     );
 
@@ -213,13 +241,16 @@ describe('POST /payments/inquire (e2e)', () => {
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    const sign = (role: Role) =>
-      new JwtSigner({
+    const sign = (role: Role) => {
+      const sub = randomUUID();
+      testUsers.set(sub, makeActiveUser(sub, role));
+      return new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
-      }).sign({ sub: randomUUID(), role });
+      }).sign({ sub, role });
+    };
 
     customerToken = sign(Role.Customer);
     agentToken = sign(Role.Agent);

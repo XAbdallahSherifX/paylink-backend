@@ -1,7 +1,7 @@
 import { UnprocessableEntityException } from '@nestjs/common';
-import { FixedFeeStrategy } from './fixed-fee.strategy.js';
-import { PercentageFeeStrategy } from './percentage-fee.strategy.js';
-import { TieredFeeStrategy } from './tiered-fee.strategy.js';
+import { FixedFeeStrategy } from '../strategies/fixed-fee.strategy.js';
+import { PercentageFeeStrategy } from '../strategies/percentage-fee.strategy.js';
+import { TieredFeeStrategy } from '../strategies/tiered-fee.strategy.js';
 
 describe('Fee strategies', () => {
   it('fixed returns the flat fee', () => {

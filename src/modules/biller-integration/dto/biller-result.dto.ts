@@ -13,6 +13,7 @@ export const BILLER_RESULT_STATUS = {
   Confirmed: 'Confirmed',
   Accepted: 'Accepted',
   Refused: 'Refused',
+  NotFound: 'NotFound',
   Timeout: 'Timeout',
   TechnicalError: 'TechnicalError',
 } as const;
@@ -186,10 +187,19 @@ const billerRequeryAcceptedSchema = z.object({
   acceptedAt: z.date(),
 });
 
+const billerRequeryNotFoundSchema = z.object({
+  status: z.literal(BILLER_RESULT_STATUS.NotFound),
+  paymentReference: z.string().min(1).max(64),
+  canonicalErrorCode: z.literal(CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND),
+  customerSafeReason: z.string().min(1),
+  rawBillerErrorCode: rawBillerErrorCodeSchema,
+});
+
 export const billerRequeryResultSchema = z.discriminatedUnion('status', [
   billerRequeryConfirmedSchema,
   billerRequeryAcceptedSchema,
   billerTransactionRefusedSchema,
+  billerRequeryNotFoundSchema,
   billerTransactionTimeoutSchema,
   billerTransactionTechnicalErrorSchema,
 ]);

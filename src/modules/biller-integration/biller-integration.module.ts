@@ -35,11 +35,13 @@ import { RequeryPaymentCommand } from './commands/requery-payment.command.js';
 import {
   BILLER_ADAPTER_CREATORS,
   BILLER_CODE_ADAPTER_CREATORS,
+  BILLER_TIMEOUT_MS,
 } from './constants/biller-integration.constants.js';
 import { BillerCallbacksController } from './controllers/biller-callbacks.controller.js';
 import { BillerAdapterFactory } from './factory/biller-adapter.factory.js';
 import { TopUpNetHmacGuard } from './guards/topupnet-hmac.guard.js';
 import { BillerHttpClientRegistry } from './http/biller-http-client.registry.js';
+import { loadBillerTimeoutMs } from './http/biller-http.config.js';
 import type {
   BillerAdapterCreator,
   BillerAdapterCreatorMap,
@@ -99,6 +101,10 @@ function createNetCoAdapterCreator(
   controllers: [BillerCallbacksController],
   providers: [
     BillerAdapterRepository,
+    {
+      provide: BILLER_TIMEOUT_MS,
+      useFactory: () => loadBillerTimeoutMs(),
+    },
     BillerHttpClientRegistry,
     {
       provide: ELECTROCO_CONFIG,
@@ -164,6 +170,7 @@ function createNetCoAdapterCreator(
   ],
   exports: [
     BillerAdapterRepository,
+    BILLER_TIMEOUT_MS,
     BillerHttpClientRegistry,
     BillerAdapterFactory,
     ELECTROCO_CONFIG,

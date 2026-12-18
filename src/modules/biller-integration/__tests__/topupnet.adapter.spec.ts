@@ -206,7 +206,7 @@ describe('TopUpNetAdapter (Async REST/JSON + HMAC Verification)', () => {
       }
 
       expect(await adapter.requery('PAY-TUN-R4')).toMatchObject({
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference: 'PAY-TUN-R4',
         canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
         rawBillerErrorCode: 'TUN_TOPUP_NOT_FOUND',
@@ -553,6 +553,75 @@ describe('TopUpNetAdapter (Async REST/JSON + HMAC Verification)', () => {
       expect(customCfg.callbackWebhookSecret).toBe('env-secret-123');
       expect(customCfg.signatureHeaderName).toBe('x-custom-topup-sig');
     });
+    it('maps HTTP 401 and 403 failures to TechnicalError across inquire, pay, and requery (never Refused)', async () => {
+      const responses: BillerHttpTransportResponse[] = [
+        {
+          statusCode: 401,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ errorCode: 'TUN_UNAUTHORIZED' }),
+        },
+        {
+          statusCode: 403,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ errorCode: 'TUN_FORBIDDEN' }),
+        },
+        {
+          statusCode: 401,
+          headers: { 'content-type': 'application/json' },
+          body: '',
+        },
+      ];
+      let idx = 0;
+      const { transport } = createAsyncRestMockTransport(() => responses[idx++]!);
+      const client = new BillerHttpClient(
+        'biller-topupnet',
+        'http://topupnet.local/api',
+        { transport },
+      );
+      const adapter = new TopUpNetAdapter({
+        billerId: 'biller-topupnet',
+        httpClient: client,
+      });
+
+      expect(
+        await adapter.inquire({
+          billerId: 'biller-topupnet',
+          serviceId: 'svc-mobile',
+          customerIdentifier: '+201001234567',
+        }),
+      ).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        rawBillerErrorCode: 'TUN_UNAUTHORIZED',
+        httpStatus: 401,
+      });
+
+      expect(
+        await adapter.pay({
+          paymentReference: 'PAY-TUN-403',
+          idempotencyKey: 'idem-tun-403',
+          billerId: 'biller-topupnet',
+          serviceId: 'svc-mobile',
+          customerIdentifier: '+201001234567',
+          amount: '50.00',
+          currency: 'EGP',
+        }),
+      ).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        rawBillerErrorCode: 'TUN_FORBIDDEN',
+        httpStatus: 403,
+      });
+
+      expect(await adapter.requery('PAY-TUN-401')).toMatchObject({
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        rawBillerErrorCode: 'HTTP_401',
+        httpStatus: 401,
+      });
+
+      client.destroy();
+    });
   });
 
   describe('NestJS DI & BillerAdapterFactory integration', () => {
@@ -579,10 +648,16 @@ describe('TopUpNetAdapter (Async REST/JSON + HMAC Verification)', () => {
         .compile();
 
       const repo = moduleRef.get(BillerAdapterRepository);
-      vi.spyOn(repo, 'findByBillerId').mockResolvedValueOnce(adapterRow);
+      vi.spyOn(repo, 'findByBillerIdWithCode').mockResolvedValueOnce({
+        ...adapterRow,
+        billerCode: 'TopUpNet',
+        billerName: 'TopUpNet',
+        billerIsActive: true,
+      });
       vi.spyOn(repo, 'findByBillerCode').mockResolvedValueOnce({
         ...adapterRow,
         billerCode: 'TopUpNet',
+        billerName: 'TopUpNet',
         billerIsActive: true,
       });
 

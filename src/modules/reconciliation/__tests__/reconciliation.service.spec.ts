@@ -1143,5 +1143,115 @@ describe('ReconciliationService & NightlyReconciliationJob (Unit Tests — FR-26
       await harness.cronJob.handleNightlyReconciliation(SETTLEMENT_DATE);
       expect(spy).toHaveBeenCalledWith(SETTLEMENT_DATE);
     });
+
+    it('wraps Uploaded -> saveMany -> Reconciled -> audit inside db.transaction and emits events strictly post-commit', async () => {
+      const timeline: string[] = [];
+      const mockTx = { __tx: true };
+      const mockDb = {
+        transaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) => {
+          timeline.push('tx:begin');
+          const out = await cb(mockTx);
+          timeline.push('tx:commit');
+          return out;
+        }),
+      };
+
+      const unknownPayment = createPayment({
+        paymentReference: 'PAY-20261123-7777',
+        billAmount: '150.00',
+        status: 'Unknown',
+      });
+      const filesRepo = {
+        findByBillerAndDate: vi.fn().mockResolvedValue(null),
+        save: vi.fn(async (file: NewSettlementFile, tx?: unknown) => {
+          timeline.push(`file:${file.status}:tx=${tx === mockTx}`);
+          return {
+            fileId: '00000000-0000-4000-8000-000000009901',
+            billerId: file.billerId,
+            settlementDate: file.settlementDate,
+            fileName: file.fileName,
+            status: file.status ?? 'Uploaded',
+            errorMessage: file.errorMessage ?? null,
+            processedAt: file.processedAt ?? null,
+          } satisfies SettlementFile;
+        }),
+      };
+      const itemsRepo = {
+        saveMany: vi.fn(async (items: NewReconciliationItem[], tx?: unknown) => {
+          timeline.push(`items:${items.length}:tx=${tx === mockTx}`);
+          return items.map((item) => ({
+            reconItemId: randomUUID(),
+            fileId: item.fileId,
+            paymentId: item.paymentId ?? null,
+            paymentReference: item.paymentReference ?? null,
+            billerReference: item.billerReference,
+            billerAmount: item.billerAmount ?? null,
+            paylinkAmount: item.paylinkAmount ?? null,
+            paylinkStatus: item.paylinkStatus ?? null,
+            billerStatus: item.billerStatus ?? null,
+            discrepancyType: item.discrepancyType,
+            category: item.category ?? null,
+            description: item.description ?? null,
+            isResolved: item.isResolved ?? false,
+          }));
+        }),
+        findByFileId: vi.fn().mockResolvedValue([]),
+      };
+      const paymentsRepo = {
+        findByBillerAndCairoDate: vi.fn().mockResolvedValue([unknownPayment]),
+        findByReference: vi.fn().mockResolvedValue(unknownPayment),
+      };
+      const billerRepo = {
+        findById: vi.fn().mockResolvedValue(BILLERS[0]),
+      };
+      const auditSvc = {
+        logAction: vi.fn(async (_input: unknown, tx?: unknown) => {
+          timeline.push(`audit:tx=${tx === mockTx}`);
+          return {};
+        }),
+      };
+      const emitter = new EventEmitter2();
+      emitter.on(RECONCILIATION_EVENTS.PAYMENT_CONFIRMED, () => {
+        timeline.push('event:payment_confirmed');
+      });
+
+      const txService = new ReconciliationService(
+        filesRepo as unknown as SettlementFileRepository,
+        itemsRepo as unknown as ReconciliationItemRepository,
+        paymentsRepo as unknown as PaymentRepository,
+        billerRepo as unknown as BillerRepository,
+        new SettlementFileParser(),
+        auditSvc as unknown as AuditService,
+        emitter,
+        undefined,
+        mockDb as unknown as import('../../../database/db.types.js').DrizzleDb,
+      );
+
+      await txService.processSettlementFile(
+        {
+          billerId: ELECTROCO_BILLER_ID,
+          settlementDate: SETTLEMENT_DATE,
+          fileName: 'electroco-tx.csv',
+          content: buildCsvSettlementFile([
+            {
+              paymentReference: 'PAY-20261123-7777',
+              billerReference: 'ELC-7777',
+              billAmount: '150.00',
+            },
+          ]),
+        },
+        SUPPORT_USER,
+      );
+
+      expect(timeline).toEqual([
+        'tx:begin',
+        'file:Uploaded:tx=true',
+        'items:1:tx=true',
+        'file:Reconciled:tx=true',
+        'audit:tx=true',
+        'tx:commit',
+        'event:payment_confirmed',
+      ]);
+    });
   });
 });

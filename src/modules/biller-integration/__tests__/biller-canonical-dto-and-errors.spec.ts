@@ -188,6 +188,18 @@ describe('Canonical Biller DTOs, DECIMAL(19, 2) Money & Proprietary Error Mappin
       });
       expect(pendingRequeryWithoutAmount.success).toBe(true);
 
+      const notFoundRequery = billerRequeryResultSchema.safeParse({
+        status: BILLER_RESULT_STATUS.NotFound,
+        paymentReference: 'PAY-ASYNC-404',
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+          ],
+        rawBillerErrorCode: 'TUN_TOPUP_NOT_FOUND',
+      });
+      expect(notFoundRequery.success).toBe(true);
+
       const confirmedRequeryWithInvalidAmount =
         billerRequeryResultSchema.safeParse({
           status: BILLER_RESULT_STATUS.Confirmed,

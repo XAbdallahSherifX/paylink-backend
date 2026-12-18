@@ -1,3 +1,4 @@
+import { InjectDrizzle } from '@nestjs/drizzle';
 import {
   BadRequestException,
   Inject,
@@ -20,6 +21,7 @@ import {
   subtractMoney,
   toMoney,
 } from '../../../common/utils/money.util.js';
+import type { DbExecutor, DrizzleDb } from '../../../database/db.types.js';
 import type {
   DiscrepancyType,
   NewReconciliationItem,
@@ -122,6 +124,9 @@ export class ReconciliationService {
     @Optional()
     @Inject(SETTLEMENT_FILE_PROVIDER)
     private readonly settlementFileProvider?: ISettlementFileProvider,
+    @Optional()
+    @InjectDrizzle()
+    private readonly db?: DrizzleDb,
   ) {}
 
   async processSettlementFile(
@@ -133,22 +138,22 @@ export class ReconciliationService {
       throw new NotFoundException(`Biller "${dto.billerId}" was not found`);
     }
 
-    const existingFile =
+    const existingFileBefore =
       await this.settlementFileRepository.findByBillerAndDate(
         dto.billerId,
         dto.settlementDate,
       );
 
     // Scenario 9: Idempotent re-run of an already reconciled settlement file
-    if (existingFile && existingFile.status === 'Reconciled') {
+    if (existingFileBefore && existingFileBefore.status === 'Reconciled') {
       const existingItems =
         await this.reconciliationItemRepository.findByFileId(
-          existingFile.fileId,
+          existingFileBefore.fileId,
         );
       await this.recordAudit({
         actor,
         targetEntity: AUDIT_TARGET_ENTITIES.SettlementFile,
-        targetId: existingFile.fileId,
+        targetId: existingFileBefore.fileId,
         reason: `Idempotent repeat reconciliation run — settlement file for ${biller.name} on ${dto.settlementDate} is already reconciled`,
         newValue: {
           billerId: dto.billerId,
@@ -158,10 +163,10 @@ export class ReconciliationService {
         },
       });
       this.logger.log(
-        `Idempotent replay for biller ${biller.name} on ${dto.settlementDate} (fileId=${existingFile.fileId})`,
+        `Idempotent replay for biller ${biller.name} on ${dto.settlementDate} (fileId=${existingFileBefore.fileId})`,
       );
       return this.buildFileReport(
-        existingFile,
+        existingFileBefore,
         biller.name,
         existingItems,
         true,
@@ -184,28 +189,34 @@ export class ReconciliationService {
             ? error.message
             : 'Malformed settlement file';
 
-      const rejectedFile = await this.settlementFileRepository.save({
-        fileId: existingFile?.fileId,
-        billerId: dto.billerId,
-        settlementDate: dto.settlementDate,
-        fileName: dto.fileName,
-        status: 'Rejected',
-        errorMessage,
-        processedAt: new Date(),
-      });
+      await this.runInTx(async (tx) => {
+        const rejectedFile = await this.saveSettlementFile(
+          {
+            fileId: existingFileBefore?.fileId,
+            billerId: dto.billerId,
+            settlementDate: dto.settlementDate,
+            fileName: dto.fileName,
+            status: 'Rejected',
+            errorMessage,
+            processedAt: new Date(),
+          },
+          tx,
+        );
 
-      await this.recordAudit({
-        actor,
-        targetEntity: AUDIT_TARGET_ENTITIES.SettlementFile,
-        targetId: rejectedFile.fileId,
-        reason: `Settlement file rejected due to schema/validation error: ${errorMessage}`,
-        newValue: {
-          billerId: dto.billerId,
-          settlementDate: dto.settlementDate,
-          fileName: dto.fileName,
-          status: 'Rejected',
-          errorMessage,
-        },
+        await this.recordAudit({
+          actor,
+          targetEntity: AUDIT_TARGET_ENTITIES.SettlementFile,
+          targetId: rejectedFile.fileId,
+          reason: `Settlement file rejected due to schema/validation error: ${errorMessage}`,
+          newValue: {
+            billerId: dto.billerId,
+            settlementDate: dto.settlementDate,
+            fileName: dto.fileName,
+            status: 'Rejected',
+            errorMessage,
+          },
+          tx,
+        });
       });
 
       this.logger.warn(
@@ -215,113 +226,279 @@ export class ReconciliationService {
       throw new BadRequestException(errorMessage);
     }
 
-    // Persist file as Uploaded prior to matching
-    const uploadedFile = await this.settlementFileRepository.save({
-      fileId: existingFile?.fileId,
-      billerId: dto.billerId,
-      settlementDate: dto.settlementDate,
-      fileName: dto.fileName,
-      status: 'Uploaded',
-      errorMessage: null,
-      processedAt: null,
-    });
+    const txOutcome = await this.runInTx(async (tx) => {
+      const existingFile = tx
+        ? await this.settlementFileRepository.findByBillerAndDate(
+            dto.billerId,
+            dto.settlementDate,
+            tx,
+          )
+        : existingFileBefore;
 
-    // Fetch all PayLink payments for this biller and Africa/Cairo business date
-    const billerPayments =
-      await this.paymentRepository.findByBillerAndCairoDate(
-        dto.billerId,
-        dto.settlementDate,
-      );
-
-    const paymentsByRef = new Map<string, Payment>();
-    for (const payment of billerPayments) {
-      paymentsByRef.set(
-        payment.paymentReference.trim().toLowerCase(),
-        payment,
-      );
-    }
-
-    const newItems: NewReconciliationItem[] = [];
-    const seenReferences = new Set<string>();
-    const matchedPaymentIds = new Set<string>();
-
-    const pendingConfirmedEvents: ReconciliationPaymentConfirmedEvent[] = [];
-    const pendingMissingEvents: ReconciliationPaymentMissingEvent[] = [];
-    const pendingDiscrepancyIndices: Array<{
-      readonly itemIndex: number;
-      readonly paymentId: string | null;
-      readonly billerReference: string;
-      readonly discrepancyType: DiscrepancyType;
-    }> = [];
-
-    // Line-by-line matching of settlement rows
-    for (const line of parsedFile.lines) {
-      const normalizedRef = line.paymentReference.trim().toLowerCase();
-
-      // Scenario 8: Duplicate payment reference within the same settlement file
-      if (seenReferences.has(normalizedRef)) {
-        const itemIndex = newItems.length;
-        newItems.push({
-          fileId: uploadedFile.fileId,
-          paymentId: null,
-          paymentReference: line.paymentReference,
-          billerReference: line.billerReference,
-          billerAmount: line.billAmount,
-          paylinkAmount: null,
-          paylinkStatus: null,
-          billerStatus: line.billerStatus,
-          discrepancyType: 'DuplicateInFile',
-          category: 'DuplicateInSettlement',
-          description: `Duplicate line in settlement file at line ${line.lineNumber} for reference ${line.paymentReference}`,
-          isResolved: false,
+      if (existingFile && existingFile.status === 'Reconciled') {
+        const existingItems = tx
+          ? await this.reconciliationItemRepository.findByFileId(
+              existingFile.fileId,
+              tx,
+            )
+          : await this.reconciliationItemRepository.findByFileId(
+              existingFile.fileId,
+            );
+        await this.recordAudit({
+          actor,
+          targetEntity: AUDIT_TARGET_ENTITIES.SettlementFile,
+          targetId: existingFile.fileId,
+          reason: `Idempotent repeat reconciliation run — settlement file for ${biller.name} on ${dto.settlementDate} is already reconciled`,
+          newValue: {
+            billerId: dto.billerId,
+            settlementDate: dto.settlementDate,
+            fileName: dto.fileName,
+            idempotentReplay: true,
+          },
+          tx,
         });
-        pendingDiscrepancyIndices.push({
-          itemIndex,
-          paymentId: null,
-          billerReference: line.billerReference,
-          discrepancyType: 'DuplicateInFile',
-        });
-        continue;
+        return {
+          report: this.buildFileReport(
+            existingFile,
+            biller.name,
+            existingItems,
+            true,
+          ),
+          reconciledFileId: existingFile.fileId,
+          savedItems: [] as ReconciliationItem[],
+          pendingConfirmedEvents: [] as ReconciliationPaymentConfirmedEvent[],
+          pendingMissingEvents: [] as ReconciliationPaymentMissingEvent[],
+          pendingDiscrepancyIndices: [] as Array<{
+            readonly itemIndex: number;
+            readonly paymentId: string | null;
+            readonly billerReference: string;
+            readonly discrepancyType: DiscrepancyType;
+          }>,
+        };
       }
 
-      seenReferences.add(normalizedRef);
+      // Persist file as Uploaded prior to matching inside this transaction
+      const uploadedFile = await this.saveSettlementFile(
+        {
+          fileId: existingFile?.fileId,
+          billerId: dto.billerId,
+          settlementDate: dto.settlementDate,
+          fileName: dto.fileName,
+          status: 'Uploaded',
+          errorMessage: null,
+          processedAt: null,
+        },
+        tx,
+      );
 
-      const payment =
-        paymentsByRef.get(normalizedRef) ??
-        (await this.paymentRepository.findByReference(line.paymentReference));
+      // Fetch all PayLink payments for this biller and Africa/Cairo business date
+      const billerPayments = tx
+        ? await this.paymentRepository.findByBillerAndCairoDate(
+            dto.billerId,
+            dto.settlementDate,
+            tx,
+          )
+        : await this.paymentRepository.findByBillerAndCairoDate(
+            dto.billerId,
+            dto.settlementDate,
+          );
 
-      // Scenario 6: Reference in settlement file does not exist in PayLink
-      if (!payment) {
-        const itemIndex = newItems.length;
-        newItems.push({
-          fileId: uploadedFile.fileId,
-          paymentId: null,
-          paymentReference: line.paymentReference,
-          billerReference: line.billerReference,
-          billerAmount: line.billAmount,
-          paylinkAmount: null,
-          paylinkStatus: null,
-          billerStatus: line.billerStatus,
-          discrepancyType: 'MissingInPayLink',
-          category: 'UnknownToPayLink',
-          description: `In settlement but unknown to PayLink (reference ${line.paymentReference}, amount ${line.billAmount} EGP)`,
-          isResolved: false,
-        });
-        pendingDiscrepancyIndices.push({
-          itemIndex,
-          paymentId: null,
-          billerReference: line.billerReference,
-          discrepancyType: 'MissingInPayLink',
-        });
-        continue;
+      const paymentsByRef = new Map<string, Payment>();
+      for (const payment of billerPayments) {
+        paymentsByRef.set(
+          payment.paymentReference.trim().toLowerCase(),
+          payment,
+        );
       }
 
-      matchedPaymentIds.add(payment.paymentId);
-      const paylinkBillAmount = toMoney(payment.billAmount);
-      const amountDiff = compareMoney(paylinkBillAmount, line.billAmount);
+      const newItems: NewReconciliationItem[] = [];
+      const seenReferences = new Set<string>();
+      const matchedPaymentIds = new Set<string>();
 
-      // Scenario 2 (Hard Case 7): Settled by biller but Failed or Refunded in PayLink
-      if (payment.status === 'Failed' || payment.status === 'Refunded') {
+      const pendingConfirmedEvents: ReconciliationPaymentConfirmedEvent[] = [];
+      const pendingMissingEvents: ReconciliationPaymentMissingEvent[] = [];
+      const pendingDiscrepancyIndices: Array<{
+        readonly itemIndex: number;
+        readonly paymentId: string | null;
+        readonly billerReference: string;
+        readonly discrepancyType: DiscrepancyType;
+      }> = [];
+
+      // Line-by-line matching of settlement rows
+      for (const line of parsedFile.lines) {
+        const normalizedRef = line.paymentReference.trim().toLowerCase();
+
+        // Scenario 8: Duplicate payment reference within the same settlement file
+        if (seenReferences.has(normalizedRef)) {
+          const itemIndex = newItems.length;
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: null,
+            paymentReference: line.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+            paylinkAmount: null,
+            paylinkStatus: null,
+            billerStatus: line.billerStatus,
+            discrepancyType: 'DuplicateInFile',
+            category: 'DuplicateInSettlement',
+            description: `Duplicate line in settlement file at line ${line.lineNumber} for reference ${line.paymentReference}`,
+            isResolved: false,
+          });
+          pendingDiscrepancyIndices.push({
+            itemIndex,
+            paymentId: null,
+            billerReference: line.billerReference,
+            discrepancyType: 'DuplicateInFile',
+          });
+          continue;
+        }
+
+        seenReferences.add(normalizedRef);
+
+        const payment =
+          paymentsByRef.get(normalizedRef) ??
+          (tx
+            ? await this.paymentRepository.findByReference(
+                line.paymentReference,
+                tx,
+              )
+            : await this.paymentRepository.findByReference(
+                line.paymentReference,
+              ));
+
+        // Scenario 6: Reference in settlement file does not exist in PayLink
+        if (!payment) {
+          const itemIndex = newItems.length;
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: null,
+            paymentReference: line.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+            paylinkAmount: null,
+            paylinkStatus: null,
+            billerStatus: line.billerStatus,
+            discrepancyType: 'MissingInPayLink',
+            category: 'UnknownToPayLink',
+            description: `In settlement but unknown to PayLink (reference ${line.paymentReference}, amount ${line.billAmount} EGP)`,
+            isResolved: false,
+          });
+          pendingDiscrepancyIndices.push({
+            itemIndex,
+            paymentId: null,
+            billerReference: line.billerReference,
+            discrepancyType: 'MissingInPayLink',
+          });
+          continue;
+        }
+
+        matchedPaymentIds.add(payment.paymentId);
+        const paylinkBillAmount = toMoney(payment.billAmount);
+        const amountDiff = compareMoney(paylinkBillAmount, line.billAmount);
+
+        // Scenario 2 (Hard Case 7): Settled by biller but Failed or Refunded in PayLink
+        if (payment.status === 'Failed' || payment.status === 'Refunded') {
+          const itemIndex = newItems.length;
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+            paylinkAmount: paylinkBillAmount,
+            paylinkStatus: payment.status,
+            billerStatus: line.billerStatus,
+            discrepancyType: 'StatusMismatch',
+            category: 'SettledButFailedInPayLink',
+            description: `Settled by biller (${line.billerStatus}) but ${payment.status} in PayLink`,
+            isResolved: false,
+          });
+          pendingDiscrepancyIndices.push({
+            itemIndex,
+            paymentId: payment.paymentId,
+            billerReference: line.billerReference,
+            discrepancyType: 'StatusMismatch',
+          });
+          continue;
+        }
+
+        // Scenario 7: Amount mismatch (never auto-confirm Unknown if amounts differ!)
+        if (amountDiff !== 0) {
+          const variance = computeAbsoluteVariance(
+            paylinkBillAmount,
+            line.billAmount,
+          );
+          const itemIndex = newItems.length;
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+            paylinkAmount: paylinkBillAmount,
+            paylinkStatus: payment.status,
+            billerStatus: line.billerStatus,
+            discrepancyType: 'AmountMismatch',
+            category: 'AmountMismatch',
+            description: `Amount mismatch: PayLink ${paylinkBillAmount} EGP vs biller ${line.billAmount} EGP (variance ${variance} EGP)`,
+            isResolved: false,
+          });
+          pendingDiscrepancyIndices.push({
+            itemIndex,
+            paymentId: payment.paymentId,
+            billerReference: line.billerReference,
+            discrepancyType: 'AmountMismatch',
+          });
+          continue;
+        }
+
+        // Scenario 1: Clean match (Completed + exact bill_amount match)
+        if (payment.status === 'Completed') {
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+            paylinkAmount: paylinkBillAmount,
+            paylinkStatus: payment.status,
+            billerStatus: line.billerStatus,
+            discrepancyType: 'Matched',
+            category: 'Matched',
+            description: 'Matched',
+            isResolved: true,
+          });
+          continue;
+        }
+
+        // Scenario 3: Unknown payment confirmed by settlement file with matching bill_amount
+        if (payment.status === 'Unknown') {
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+            paylinkAmount: paylinkBillAmount,
+            paylinkStatus: payment.status,
+            billerStatus: line.billerStatus,
+            discrepancyType: 'Matched',
+            category: 'ResolvedConfirmed',
+            description: 'Resolved: confirmed by biller settlement file',
+            isResolved: true,
+          });
+          pendingConfirmedEvents.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: line.billerReference,
+            billerAmount: line.billAmount,
+          });
+          continue;
+        }
+
+        // Other unexpected non-terminal PayLink status in settlement file
         const itemIndex = newItems.length;
         newItems.push({
           fileId: uploadedFile.fileId,
@@ -334,7 +511,7 @@ export class ReconciliationService {
           billerStatus: line.billerStatus,
           discrepancyType: 'StatusMismatch',
           category: 'SettledButFailedInPayLink',
-          description: `Settled by biller (${line.billerStatus}) but ${payment.status} in PayLink`,
+          description: `Settled by biller (${line.billerStatus}) while payment status in PayLink is ${payment.status}`,
           isResolved: false,
         });
         pendingDiscrepancyIndices.push({
@@ -343,224 +520,139 @@ export class ReconciliationService {
           billerReference: line.billerReference,
           discrepancyType: 'StatusMismatch',
         });
-        continue;
       }
 
-      // Scenario 7: Amount mismatch (never auto-confirm Unknown if amounts differ!)
-      if (amountDiff !== 0) {
-        const variance = computeAbsoluteVariance(
-          paylinkBillAmount,
-          line.billAmount,
-        );
-        const itemIndex = newItems.length;
-        newItems.push({
-          fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-          billerReference: line.billerReference,
-          billerAmount: line.billAmount,
-          paylinkAmount: paylinkBillAmount,
-          paylinkStatus: payment.status,
-          billerStatus: line.billerStatus,
-          discrepancyType: 'AmountMismatch',
-          category: 'AmountMismatch',
-          description: `Amount mismatch: PayLink ${paylinkBillAmount} EGP vs biller ${line.billAmount} EGP (variance ${variance} EGP)`,
-          isResolved: false,
-        });
-        pendingDiscrepancyIndices.push({
-          itemIndex,
-          paymentId: payment.paymentId,
-          billerReference: line.billerReference,
-          discrepancyType: 'AmountMismatch',
-        });
-        continue;
+      // Check PayLink payments for this biller/date omitted from the complete settlement file
+      for (const payment of billerPayments) {
+        if (matchedPaymentIds.has(payment.paymentId)) {
+          continue;
+        }
+
+        const paylinkBillAmount = toMoney(payment.billAmount);
+
+        // Scenario 4: Unknown payment missing from complete, schema-valid settlement file
+        if (payment.status === 'Unknown') {
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: payment.paymentReference,
+            billerAmount: null,
+            paylinkAmount: paylinkBillAmount,
+            paylinkStatus: payment.status,
+            billerStatus: null,
+            discrepancyType: 'MissingInBiller',
+            category: 'ResolvedNotReceived',
+            description:
+              'Resolved: not received by biller in complete settlement file',
+            isResolved: true,
+          });
+          pendingMissingEvents.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+          });
+          continue;
+        }
+
+        // Scenario 5: Completed payment missing from settlement file
+        if (payment.status === 'Completed') {
+          const itemIndex = newItems.length;
+          newItems.push({
+            fileId: uploadedFile.fileId,
+            paymentId: payment.paymentId,
+            paymentReference: payment.paymentReference,
+            billerReference: payment.paymentReference,
+            billerAmount: null,
+            paylinkAmount: paylinkBillAmount,
+            paylinkStatus: payment.status,
+            billerStatus: null,
+            discrepancyType: 'MissingInBiller',
+            category: 'CompletedMissingInSettlement',
+            description: 'Completed in PayLink but missing from settlement',
+            isResolved: false,
+          });
+          pendingDiscrepancyIndices.push({
+            itemIndex,
+            paymentId: payment.paymentId,
+            billerReference: payment.paymentReference,
+            discrepancyType: 'MissingInBiller',
+          });
+        }
       }
 
-      // Scenario 1: Clean match (Completed + exact bill_amount match)
-      if (payment.status === 'Completed') {
-        newItems.push({
-          fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-          billerReference: line.billerReference,
-          billerAmount: line.billAmount,
-          paylinkAmount: paylinkBillAmount,
-          paylinkStatus: payment.status,
-          billerStatus: line.billerStatus,
-          discrepancyType: 'Matched',
-          category: 'Matched',
-          description: 'Matched',
-          isResolved: true,
-        });
-        continue;
-      }
+      // Persist items and mark file as Reconciled atomically inside tx
+      const savedItems = tx
+        ? await this.reconciliationItemRepository.saveMany(newItems, tx)
+        : await this.reconciliationItemRepository.saveMany(newItems);
 
-      // Scenario 3: Unknown payment confirmed by settlement file with matching bill_amount
-      if (payment.status === 'Unknown') {
-        newItems.push({
+      const reconciledFile = await this.saveSettlementFile(
+        {
           fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-          billerReference: line.billerReference,
-          billerAmount: line.billAmount,
-          paylinkAmount: paylinkBillAmount,
-          paylinkStatus: payment.status,
-          billerStatus: line.billerStatus,
-          discrepancyType: 'Matched',
-          category: 'ResolvedConfirmed',
-          description: 'Resolved: confirmed by biller settlement file',
-          isResolved: true,
-        });
-        pendingConfirmedEvents.push({
-          fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-          billerReference: line.billerReference,
-          billerAmount: line.billAmount,
-        });
-        continue;
-      }
+          billerId: dto.billerId,
+          settlementDate: dto.settlementDate,
+          fileName: dto.fileName,
+          status: 'Reconciled',
+          errorMessage: null,
+          processedAt: new Date(),
+        },
+        tx,
+      );
 
-      // Other unexpected non-terminal PayLink status in settlement file
-      const itemIndex = newItems.length;
-      newItems.push({
-        fileId: uploadedFile.fileId,
-        paymentId: payment.paymentId,
-        paymentReference: payment.paymentReference,
-        billerReference: line.billerReference,
-        billerAmount: line.billAmount,
-        paylinkAmount: paylinkBillAmount,
-        paylinkStatus: payment.status,
-        billerStatus: line.billerStatus,
-        discrepancyType: 'StatusMismatch',
-        category: 'SettledButFailedInPayLink',
-        description: `Settled by biller (${line.billerStatus}) while payment status in PayLink is ${payment.status}`,
-        isResolved: false,
+      const report = this.buildFileReport(
+        reconciledFile,
+        biller.name,
+        savedItems,
+        false,
+      );
+
+      await this.recordAudit({
+        actor,
+        targetEntity: AUDIT_TARGET_ENTITIES.SettlementFile,
+        targetId: reconciledFile.fileId,
+        reason: `Reconciled settlement file "${dto.fileName}" for ${biller.name} on ${dto.settlementDate}`,
+        newValue: {
+          billerId: dto.billerId,
+          settlementDate: dto.settlementDate,
+          matchedCount: report.summary.matchedCount,
+          matchedTotalAmount: report.summary.matchedTotalAmount,
+          resolvedConfirmedCount: report.summary.resolvedConfirmedCount,
+          resolvedNotReceivedCount: report.summary.resolvedNotReceivedCount,
+          discrepancyCount: report.summary.discrepancyCount,
+        },
+        tx,
       });
-      pendingDiscrepancyIndices.push({
-        itemIndex,
-        paymentId: payment.paymentId,
-        billerReference: line.billerReference,
-        discrepancyType: 'StatusMismatch',
-      });
-    }
 
-    // Check PayLink payments for this biller/date omitted from the complete settlement file
-    for (const payment of billerPayments) {
-      if (matchedPaymentIds.has(payment.paymentId)) {
-        continue;
-      }
-
-      const paylinkBillAmount = toMoney(payment.billAmount);
-
-      // Scenario 4: Unknown payment missing from complete, schema-valid settlement file
-      if (payment.status === 'Unknown') {
-        newItems.push({
-          fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-          billerReference: payment.paymentReference,
-          billerAmount: null,
-          paylinkAmount: paylinkBillAmount,
-          paylinkStatus: payment.status,
-          billerStatus: null,
-          discrepancyType: 'MissingInBiller',
-          category: 'ResolvedNotReceived',
-          description:
-            'Resolved: not received by biller in complete settlement file',
-          isResolved: true,
-        });
-        pendingMissingEvents.push({
-          fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-        });
-        continue;
-      }
-
-      // Scenario 5: Completed payment missing from settlement file
-      if (payment.status === 'Completed') {
-        const itemIndex = newItems.length;
-        newItems.push({
-          fileId: uploadedFile.fileId,
-          paymentId: payment.paymentId,
-          paymentReference: payment.paymentReference,
-          billerReference: payment.paymentReference,
-          billerAmount: null,
-          paylinkAmount: paylinkBillAmount,
-          paylinkStatus: payment.status,
-          billerStatus: null,
-          discrepancyType: 'MissingInBiller',
-          category: 'CompletedMissingInSettlement',
-          description: 'Completed in PayLink but missing from settlement',
-          isResolved: false,
-        });
-        pendingDiscrepancyIndices.push({
-          itemIndex,
-          paymentId: payment.paymentId,
-          billerReference: payment.paymentReference,
-          discrepancyType: 'MissingInBiller',
-        });
-      }
-    }
-
-    // Persist items and mark file as Reconciled
-    const savedItems =
-      await this.reconciliationItemRepository.saveMany(newItems);
-
-    const reconciledFile = await this.settlementFileRepository.save({
-      fileId: uploadedFile.fileId,
-      billerId: dto.billerId,
-      settlementDate: dto.settlementDate,
-      fileName: dto.fileName,
-      status: 'Reconciled',
-      errorMessage: null,
-      processedAt: new Date(),
+      return {
+        report,
+        reconciledFileId: reconciledFile.fileId,
+        savedItems,
+        pendingConfirmedEvents,
+        pendingMissingEvents,
+        pendingDiscrepancyIndices,
+      };
     });
 
-    const report = this.buildFileReport(
-      reconciledFile,
-      biller.name,
-      savedItems,
-      false,
-    );
-
-    await this.recordAudit({
-      actor,
-      targetEntity: AUDIT_TARGET_ENTITIES.SettlementFile,
-      targetId: reconciledFile.fileId,
-      reason: `Reconciled settlement file "${dto.fileName}" for ${biller.name} on ${dto.settlementDate}`,
-      newValue: {
-        billerId: dto.billerId,
-        settlementDate: dto.settlementDate,
-        matchedCount: report.summary.matchedCount,
-        matchedTotalAmount: report.summary.matchedTotalAmount,
-        resolvedConfirmedCount: report.summary.resolvedConfirmedCount,
-        resolvedNotReceivedCount: report.summary.resolvedNotReceivedCount,
-        discrepancyCount: report.summary.discrepancyCount,
-      },
-    });
-
-    // Emit domain events post-persistence
+    // Emit domain events strictly post-commit
     if (this.eventEmitter) {
-      for (const event of pendingConfirmedEvents) {
+      for (const event of txOutcome.pendingConfirmedEvents) {
         await this.eventEmitter.emitAsync(
           RECONCILIATION_EVENTS.PAYMENT_CONFIRMED,
           event,
         );
       }
 
-      for (const event of pendingMissingEvents) {
+      for (const event of txOutcome.pendingMissingEvents) {
         await this.eventEmitter.emitAsync(
           RECONCILIATION_EVENTS.PAYMENT_MISSING,
           event,
         );
       }
 
-      for (const entry of pendingDiscrepancyIndices) {
-        const savedItem = savedItems[entry.itemIndex];
+      for (const entry of txOutcome.pendingDiscrepancyIndices) {
+        const savedItem = txOutcome.savedItems[entry.itemIndex];
         const discrepancyEvent: ReconciliationDiscrepancyDetectedEvent = {
-          fileId: reconciledFile.fileId,
+          fileId: txOutcome.reconciledFileId,
           reconItemId: savedItem.reconItemId,
           paymentId: entry.paymentId,
           billerReference: entry.billerReference,
@@ -573,7 +665,7 @@ export class ReconciliationService {
       }
     }
 
-    return report;
+    return txOutcome.report;
   }
 
   async runNightlyReconciliation(
@@ -889,12 +981,29 @@ export class ReconciliationService {
     };
   }
 
+  private async runInTx<T>(fn: (tx?: DbExecutor) => Promise<T>): Promise<T> {
+    if (this.db && typeof this.db.transaction === 'function') {
+      return this.db.transaction(async (tx) => fn(tx));
+    }
+    return fn(undefined);
+  }
+
+  private saveSettlementFile(
+    file: Parameters<SettlementFileRepository['save']>[0],
+    tx?: DbExecutor,
+  ): Promise<SettlementFile> {
+    return tx
+      ? this.settlementFileRepository.save(file, tx)
+      : this.settlementFileRepository.save(file);
+  }
+
   private async recordAudit(params: {
     readonly actor?: AuthenticatedUser;
     readonly targetEntity: (typeof AUDIT_TARGET_ENTITIES)[keyof typeof AUDIT_TARGET_ENTITIES];
     readonly targetId: string | null;
     readonly reason: string;
     readonly newValue?: Record<string, string | number | boolean | null>;
+    readonly tx?: DbExecutor;
   }): Promise<void> {
     if (!this.auditService) {
       return;
@@ -903,7 +1012,7 @@ export class ReconciliationService {
       ? { actorId: params.actor.userId, actorRole: params.actor.role }
       : { actorId: null, actorRole: AUDIT_ACTOR_ROLES.System };
 
-    await this.auditService.logAction({
+    const input = {
       ...actorFields,
       actionType: AUDIT_ACTION_TYPES.ReconciliationResolution,
       targetEntity: params.targetEntity,
@@ -911,6 +1020,12 @@ export class ReconciliationService {
       oldValue: null,
       newValue: params.newValue ?? null,
       reason: params.reason,
-    });
+    };
+
+    if (params.tx) {
+      await this.auditService.logAction(input, params.tx);
+    } else {
+      await this.auditService.logAction(input);
+    }
   }
 }

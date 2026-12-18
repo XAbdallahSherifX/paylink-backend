@@ -41,8 +41,10 @@ import type {
   PaymentStatus,
   RefundRequest,
   RefundRequestStatus,
+  User,
   Wallet,
 } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletRepository } from '../../accounts-wallet/repositories/wallet.repository.js';
 import { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
 import { AuditService } from '../../audit/audit.service.js';
@@ -121,6 +123,22 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
   const paymentsStore = new Map<string, Payment>();
   const refundRequestsStore = new Map<string, RefundRequest>();
   const walletsById = new Map<string, Wallet>();
+  const testUsers = new Map<string, User>();
+
+  function makeActiveUser(userId: string, role: Role): User {
+    return {
+      userId,
+      fullName: `${role} User`,
+      phoneNumber: '+201000000001',
+      email: `${role.toLowerCase()}@paylink.eg`,
+      passwordHash: 'hashed',
+      role,
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    };
+  }
 
   let txCounter = 0;
   let failOnCommitTxNumber: number | null = null;
@@ -388,6 +406,10 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
       .useValue(refundRequestRepository)
       .overrideProvider(WalletRepository)
       .useValue(walletRepository)
+      .overrideProvider(UserRepository)
+      .useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .overrideProvider(WalletsService)
       .useValue(walletsService)
       .overrideProvider(AuditService)
@@ -415,13 +437,15 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    const sign = (sub: string, role: Role) =>
-      new JwtSigner({
+    const sign = (sub: string, role: Role) => {
+      testUsers.set(sub, makeActiveUser(sub, role));
+      return new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
       }).sign({ sub, role });
+    };
 
     ownerCustomerToken = sign(OWNER_CUSTOMER_ID, Role.Customer);
     otherCustomerToken = sign(OTHER_CUSTOMER_ID, Role.Customer);
@@ -467,7 +491,7 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
       expect(walletsService.refundCompletedPayment).not.toHaveBeenCalled();
     });
 
-    it('enforces authentication (401) and Customer-only RBAC (403 for Agent, Support, Admin)', async () => {
+    it('enforces authentication (401) and Customer/Agent RBAC (403 for Support, Admin, and non-owning Agent on Customer payment)', async () => {
       const http = app.getHttpServer();
 
       await request(http)
@@ -484,6 +508,62 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
       }
 
       expect(refundRequestRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('allows owning Agent to submit a Pending refund request (201) for an Agent-funded Completed payment, while blocking other Agents', async () => {
+      paymentsStore.set(
+        PAYMENT_ID,
+        createCompletedPayment({
+          customerId: AGENT_ID,
+          agentId: AGENT_ID,
+          billAmount: '200.00',
+          serviceFee: '2.50',
+          totalAmount: '202.50',
+          agentCommission: '1.00',
+        }),
+      );
+
+      const res = await request(app.getHttpServer())
+        .post(`/payments/${PAYMENT_ID}/refund-requests`)
+        .set(bearer(agentToken))
+        .send({ reason: 'Walk-in customer duplicate electricity payment' })
+        .expect(201);
+
+      expect(res.body).toMatchObject({
+        paymentId: PAYMENT_ID,
+        requestedByUserId: AGENT_ID,
+        reviewedBySupportId: null,
+        status: 'Pending',
+      });
+      expect(walletsService.refundCompletedPayment).not.toHaveBeenCalled();
+
+      paymentsStore.set(
+        PAYMENT_ID,
+        createCompletedPayment({
+          customerId: '00000000-0000-4000-8000-000000003399',
+          agentId: '00000000-0000-4000-8000-000000003399',
+        }),
+      );
+      await request(app.getHttpServer())
+        .post(`/payments/${PAYMENT_ID}/refund-requests`)
+        .set(bearer(agentToken))
+        .send({ reason: 'Not my payment' })
+        .expect(403);
+    });
+
+    it('translates PostgreSQL unique violation (23505) on concurrent refund request creation to 409 Conflict', async () => {
+      refundRequestRepository.save.mockRejectedValueOnce(
+        Object.assign(new Error('duplicate key value violates unique constraint'), {
+          code: '23505',
+          constraint: 'refund_requests_payment_id_unique',
+        }),
+      );
+
+      await request(app.getHttpServer())
+        .post(`/payments/${PAYMENT_ID}/refund-requests`)
+        .set(bearer(ownerCustomerToken))
+        .send({ reason: 'Concurrent duplicate request' })
+        .expect(409);
     });
 
     it('returns 403 Forbidden when a non-owning Customer submits a refund request', async () => {
@@ -527,8 +607,9 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
         .send({ reason: 'Missing payment refund' })
         .expect(404);
 
-      expect(paymentRepository.findById).toHaveBeenCalledWith(
+      expect(paymentRepository.findForUpdate).toHaveBeenCalledWith(
         MISSING_PAYMENT_ID,
+        expect.objectContaining({ __txNumber: expect.any(Number) }),
       );
       expect(refundRequestRepository.save).not.toHaveBeenCalled();
     });
@@ -846,6 +927,37 @@ describe('FR-27 Post-Completion Refund Requests & Support Review', () => {
       expect(walletsById.get(AGENT_WALLET_ID)!.availableBalance).toBe(
         '1000.00',
       );
+      expect(auditService.logAction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          oldValue: expect.objectContaining({
+            requesterReason: 'Duplicate bill charge confirmed by biller',
+          }),
+          newValue: expect.objectContaining({
+            supportReviewReason:
+              'Agent-assisted payment reversed per dispute #42.',
+            reversedAgentCommission: '1.00',
+          }),
+        }),
+        expect.anything(),
+      );
+      expect(failedEvents[0]?.failureReason).toBe(
+        'Support-approved post-completion refund processed to the funding wallet: Agent-assisted payment reversed per dispute #42.',
+      );
+    });
+
+    it('blocks self-approval even when requester matches reviewer ID', async () => {
+      refundRequestsStore.set(
+        REFUND_REQUEST_ID,
+        createRefundRequest({ requestedByUserId: SUPPORT_ID }),
+      );
+
+      await request(app.getHttpServer())
+        .patch(`/support/refund-requests/${REFUND_REQUEST_ID}`)
+        .set(bearer(supportToken))
+        .send({ decision: 'Approved', reason: 'Self approval attempt' })
+        .expect(403);
+
+      expect(walletsService.refundCompletedPayment).not.toHaveBeenCalled();
     });
 
     it('serializes concurrent double-approval attempts so only one approves and reverses funds while the second gets 409 Conflict', async () => {

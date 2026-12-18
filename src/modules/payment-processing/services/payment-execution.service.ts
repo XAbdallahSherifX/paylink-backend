@@ -28,6 +28,7 @@ import {
   type RequeryScheduleConfig,
 } from '../../biller-integration/commands/requery-payment.config.js';
 import {
+  BILLER_TIMEOUT_MS,
   CURRENCY_EGP,
   MAX_RAW_ERROR_CODE_LENGTH,
   STRICT_BILLER_TIMEOUT_MS,
@@ -138,6 +139,7 @@ function normalizeRawErrorCode(
 export class PaymentExecutionService {
   private readonly logger = new Logger(PaymentExecutionService.name);
   private readonly requerySchedule: RequeryScheduleConfig;
+  private readonly billerTimeoutMs: number;
 
   constructor(
     @InjectDrizzle() private readonly db: DrizzleDb,
@@ -152,8 +154,12 @@ export class PaymentExecutionService {
     @Optional()
     @Inject(REQUERY_SCHEDULE_CONFIG)
     requerySchedule?: RequeryScheduleConfig,
+    @Optional()
+    @Inject(BILLER_TIMEOUT_MS)
+    billerTimeoutMs?: number,
   ) {
     this.requerySchedule = requerySchedule ?? DEFAULT_REQUERY_SCHEDULE_CONFIG;
+    this.billerTimeoutMs = billerTimeoutMs ?? STRICT_BILLER_TIMEOUT_MS;
   }
 
   /**
@@ -214,9 +220,9 @@ export class PaymentExecutionService {
               CANONICAL_BILLER_ERROR_CODES.BILLER_TIMEOUT
             ],
           rawBillerErrorCode: 'ETIMEDOUT',
-          elapsedMs: Math.max(Date.now() - startedAt, STRICT_BILLER_TIMEOUT_MS),
+          elapsedMs: Math.max(Date.now() - startedAt, this.billerTimeoutMs),
         });
-      }, STRICT_BILLER_TIMEOUT_MS);
+      }, this.billerTimeoutMs);
     });
 
     try {

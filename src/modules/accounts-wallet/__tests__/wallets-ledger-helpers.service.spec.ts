@@ -1011,4 +1011,198 @@ describe('WalletsService Transactional Ledger Helpers (Stage 5)', () => {
       ).rejects.toThrow('audit write failed');
     });
   });
+
+  describe('refundCompletedPayment()', () => {
+    it('refunds a Customer-funded Completed payment (Refund + FeeReversal, zero commission reversal) after verifying Debit and Fee entries', async () => {
+      const {
+        walletsService,
+        tx,
+        findWalletForUpdate,
+        existsLedgerByTriggerAndType,
+        findLedgerByWalletAndTrigger,
+        computeBalances,
+        findPlatformAccountByCode,
+        existsPlatformByTriggerAndType,
+        computePlatformBalanceByAccountId,
+        appendLedger,
+        appendPlatformLedger,
+        saveWallet,
+        logAction,
+      } = createHelperHarness();
+
+      const feeAccount = makeFeeAccount();
+      const refundEntry = makeLedgerEntry({
+        entryType: 'Refund',
+        amount: '352.50',
+      });
+      const feeReversalEntry = makePlatformEntry({
+        entryType: 'FeeReversal',
+        amount: '-2.50',
+      });
+
+      findWalletForUpdate.mockResolvedValueOnce(
+        makeWallet({ walletId: WALLET_ID, availableBalance: '47.50' }),
+      );
+      existsLedgerByTriggerAndType.mockResolvedValueOnce(false);
+      findLedgerByWalletAndTrigger.mockResolvedValueOnce([
+        makeLedgerEntry({ entryType: 'Hold', amount: '-352.50' }),
+        makeLedgerEntry({ entryType: 'Debit', amount: '-350.00' }),
+        makeLedgerEntry({ entryType: 'Fee', amount: '-2.50' }),
+      ]);
+      computeBalances
+        .mockResolvedValueOnce({ availableBalance: '47.50', heldBalance: '0.00' })
+        .mockResolvedValueOnce({ availableBalance: '400.00', heldBalance: '0.00' });
+      findPlatformAccountByCode.mockResolvedValueOnce(feeAccount);
+      existsPlatformByTriggerAndType.mockResolvedValueOnce(false);
+      computePlatformBalanceByAccountId
+        .mockResolvedValueOnce('10.00')
+        .mockResolvedValueOnce('7.50');
+      appendLedger.mockResolvedValueOnce(refundEntry);
+      appendPlatformLedger.mockResolvedValueOnce(feeReversalEntry);
+      saveWallet.mockResolvedValueOnce(
+        makeWallet({ walletId: WALLET_ID, availableBalance: '400.00' }),
+      );
+
+      const res = await walletsService.refundCompletedPayment(
+        WALLET_ID,
+        '352.50',
+        '2.50',
+        '0.00',
+        TRIGGER_ID,
+        tx,
+      );
+
+      expect(res.refundEntry).toEqual(refundEntry);
+      expect(res.commissionReversalEntry).toBeNull();
+      expect(res.platformFeeReversalEntry).toEqual(feeReversalEntry);
+      expect(res.balances).toEqual({
+        availableBalance: '400.00',
+        heldBalance: '0.00',
+      });
+      expect(appendLedger).toHaveBeenCalledTimes(1);
+      expect(appendPlatformLedger).toHaveBeenCalledWith(
+        expect.objectContaining({
+          accountId: FEE_ACCOUNT_ID,
+          triggerId: TRIGGER_ID,
+          entryType: 'FeeReversal',
+          amount: '-2.50',
+        }),
+        tx,
+      );
+      expect(logAction).toHaveBeenCalledTimes(2);
+    });
+
+    it('refunds an Agent-funded Completed payment (+total - commission reversal) and rejects missing Debit, missing Commission, duplicate refund, or insufficient commission-offset balance', async () => {
+      const {
+        walletsService,
+        tx,
+        findWalletForUpdate,
+        existsLedgerByTriggerAndType,
+        findLedgerByWalletAndTrigger,
+        computeBalances,
+        findPlatformAccountByCode,
+        existsPlatformByTriggerAndType,
+        computePlatformBalanceByAccountId,
+        appendLedger,
+        appendPlatformLedger,
+        saveWallet,
+      } = createHelperHarness();
+
+      // Happy Agent-funded refund
+      findWalletForUpdate.mockResolvedValueOnce(
+        makeWallet({ walletId: AGENT_WALLET_ID, availableBalance: '48.50' }),
+      );
+      existsLedgerByTriggerAndType.mockResolvedValueOnce(false);
+      findLedgerByWalletAndTrigger.mockResolvedValueOnce([
+        makeLedgerEntry({ walletId: AGENT_WALLET_ID, entryType: 'Hold', amount: '-352.50' }),
+        makeLedgerEntry({ walletId: AGENT_WALLET_ID, entryType: 'Debit', amount: '-350.00' }),
+        makeLedgerEntry({ walletId: AGENT_WALLET_ID, entryType: 'Fee', amount: '-2.50' }),
+        makeLedgerEntry({ walletId: AGENT_WALLET_ID, entryType: 'Commission', amount: '1.00' }),
+      ]);
+      computeBalances
+        .mockResolvedValueOnce({ availableBalance: '48.50', heldBalance: '0.00' })
+        .mockResolvedValueOnce({ availableBalance: '400.00', heldBalance: '0.00' });
+      findPlatformAccountByCode.mockResolvedValueOnce(makeFeeAccount());
+      existsPlatformByTriggerAndType.mockResolvedValueOnce(false);
+      computePlatformBalanceByAccountId
+        .mockResolvedValueOnce('10.00')
+        .mockResolvedValueOnce('7.50');
+      const refundEntry = makeLedgerEntry({
+        walletId: AGENT_WALLET_ID,
+        entryType: 'Refund',
+        amount: '352.50',
+      });
+      const commReversal = makeLedgerEntry({
+        walletId: AGENT_WALLET_ID,
+        entryType: 'Commission',
+        amount: '-1.00',
+      });
+      appendLedger
+        .mockResolvedValueOnce(refundEntry)
+        .mockResolvedValueOnce(commReversal);
+      appendPlatformLedger.mockResolvedValueOnce(
+        makePlatformEntry({ entryType: 'FeeReversal', amount: '-2.50' }),
+      );
+      saveWallet.mockResolvedValueOnce(
+        makeWallet({ walletId: AGENT_WALLET_ID, availableBalance: '400.00' }),
+      );
+
+      const agentRes = await walletsService.refundCompletedPayment(
+        AGENT_WALLET_ID,
+        '352.50',
+        '2.50',
+        '1.00',
+        TRIGGER_ID,
+        tx,
+      );
+      expect(agentRes.commissionReversalEntry).toEqual(commReversal);
+
+      // Missing prior Debit -> 409 Conflict
+      findWalletForUpdate.mockResolvedValueOnce(makeWallet({ walletId: WALLET_ID }));
+      existsLedgerByTriggerAndType.mockResolvedValueOnce(false);
+      findLedgerByWalletAndTrigger.mockResolvedValueOnce([]);
+      await expect(
+        walletsService.refundCompletedPayment(
+          WALLET_ID,
+          '352.50',
+          '2.50',
+          '0.00',
+          TRIGGER_ID,
+          tx,
+        ),
+      ).rejects.toThrow(ConflictException);
+
+      // Missing prior positive Commission when agentCommission > 0 -> 409 Conflict
+      findWalletForUpdate.mockResolvedValueOnce(makeWallet({ walletId: AGENT_WALLET_ID }));
+      existsLedgerByTriggerAndType.mockResolvedValueOnce(false);
+      findLedgerByWalletAndTrigger.mockResolvedValueOnce([
+        makeLedgerEntry({ walletId: AGENT_WALLET_ID, entryType: 'Debit', amount: '-350.00' }),
+        makeLedgerEntry({ walletId: AGENT_WALLET_ID, entryType: 'Fee', amount: '-2.50' }),
+      ]);
+      await expect(
+        walletsService.refundCompletedPayment(
+          AGENT_WALLET_ID,
+          '352.50',
+          '2.50',
+          '1.00',
+          TRIGGER_ID,
+          tx,
+        ),
+      ).rejects.toThrow(ConflictException);
+
+      // Duplicate refund -> 409 Conflict
+      findWalletForUpdate.mockResolvedValueOnce(makeWallet({ walletId: WALLET_ID }));
+      existsLedgerByTriggerAndType.mockResolvedValueOnce(true);
+      await expect(
+        walletsService.refundCompletedPayment(
+          WALLET_ID,
+          '352.50',
+          '2.50',
+          '0.00',
+          TRIGGER_ID,
+          tx,
+        ),
+      ).rejects.toThrow(ConflictException);
+    });
+  });
 });

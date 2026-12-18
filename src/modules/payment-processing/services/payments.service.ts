@@ -3,14 +3,17 @@ import {
   BadGatewayException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   GatewayTimeoutException,
   HttpException,
+  Inject,
   Injectable,
   InternalServerErrorException,
   Logger,
   NotFoundException,
   Optional,
   ServiceUnavailableException,
+  UnauthorizedException,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -31,7 +34,9 @@ import type {
   DrizzleTx,
 } from '../../../database/db.types.js';
 import type { Payment } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletRepository } from '../../accounts-wallet/repositories/wallet.repository.js';
+import { isAccountBlocked } from '../../accounts-wallet/utils/account-block.util.js';
 import { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
 import { AUDIT_ACTOR_ROLES } from '../../audit/constants/audit.constants.js';
 import { BillerCatalogService } from '../../biller-catalog/biller-catalog.service.js';
@@ -63,8 +68,13 @@ import {
   type BillInquiryDto,
 } from '../dto/bill-inquiry.dto.js';
 import type { CreatePaymentDto } from '../dto/create-payment.dto.js';
+import {
+  PAYMENT_EVENT_PUBLISHER,
+  type PaymentEventPublisher,
+} from '../ports/payment-event-publisher.port.js';
 import { PaymentRepository } from '../repositories/payment.repository.js';
 import { PaymentStateMachine } from '../state-machine/payment-state-machine.js';
+import { validateCustomerIdentifierAgainstSchema } from '../utils/customer-identifier.util.js';
 import { PaymentExecutionService } from './payment-execution.service.js';
 import type { PaymentResultSummaryDto } from './payment-idempotency.service.js';
 import {
@@ -119,110 +129,10 @@ export interface PaymentSubmissionResponseDto extends PaymentResultSummaryDto {
   readonly scheduledRequeryOffsetsMinutes: readonly number[] | null;
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function extractPrimaryFieldDescriptor(
-  schema: Record<string, unknown>,
-): unknown {
-  if (isPlainRecord(schema.properties)) {
-    const propertyEntries = Object.entries(schema.properties);
-    if (propertyEntries.length === 1) {
-      return propertyEntries[0][1];
-    }
-    return undefined;
-  }
-
-  const entries = Object.entries(schema);
-  if (entries.length === 1) {
-    return entries[0][1];
-  }
-  return undefined;
-}
-
-function validateCustomerIdentifierAgainstSchema(
-  requiredFieldsSchema: Record<string, unknown>,
-  customerIdentifier: string,
-): void {
-  if (
-    !isPlainRecord(requiredFieldsSchema) ||
-    Object.keys(requiredFieldsSchema).length === 0
-  ) {
-    throw new BadRequestException(
-      'Service required input fields are not configured',
-    );
-  }
-
-  const descriptor = extractPrimaryFieldDescriptor(requiredFieldsSchema);
-  if (descriptor === undefined) {
-    return;
-  }
-
-  const expectedType =
-    typeof descriptor === 'string'
-      ? descriptor.trim().toLowerCase()
-      : isPlainRecord(descriptor) && typeof descriptor.type === 'string'
-        ? descriptor.type.trim().toLowerCase()
-        : undefined;
-
-  if (expectedType === 'integer' && !/^\d+$/.test(customerIdentifier)) {
-    throw new BadRequestException(
-      'Customer identifier must be a numeric integer for this service',
-    );
-  }
-
-  if (expectedType === 'number' && !/^\d+(\.\d+)?$/.test(customerIdentifier)) {
-    throw new BadRequestException(
-      'Customer identifier must be numeric for this service',
-    );
-  }
-
-  if (!isPlainRecord(descriptor)) {
-    return;
-  }
-
-  if (
-    typeof descriptor.minLength === 'number' &&
-    Number.isInteger(descriptor.minLength) &&
-    descriptor.minLength > 0 &&
-    customerIdentifier.length < descriptor.minLength
-  ) {
-    throw new BadRequestException(
-      `Customer identifier must be at least ${descriptor.minLength} characters for this service`,
-    );
-  }
-
-  if (
-    typeof descriptor.maxLength === 'number' &&
-    Number.isInteger(descriptor.maxLength) &&
-    descriptor.maxLength > 0 &&
-    customerIdentifier.length > descriptor.maxLength
-  ) {
-    throw new BadRequestException(
-      `Customer identifier must not exceed ${descriptor.maxLength} characters for this service`,
-    );
-  }
-
-  if (
-    typeof descriptor.pattern === 'string' &&
-    descriptor.pattern.trim().length > 0
-  ) {
-    let regex: RegExp;
-    try {
-      regex = new RegExp(descriptor.pattern);
-    } catch {
-      throw new BadRequestException(
-        'Service required input format configuration is invalid',
-      );
-    }
-
-    if (!regex.test(customerIdentifier)) {
-      throw new BadRequestException(
-        'Customer identifier does not match the required format for this service',
-      );
-    }
-  }
+interface PaymentNotificationEnrichment {
+  readonly billerName?: string;
+  readonly customerMobile?: string | null;
+  readonly customerEmail?: string | null;
 }
 
 @Injectable()
@@ -251,6 +161,11 @@ export class PaymentsService implements IPaymentFinalizationPort {
     private readonly walletsService?: WalletsService,
     @Optional()
     private readonly eventEmitter?: EventEmitter2,
+    @Optional()
+    private readonly userRepository?: UserRepository,
+    @Optional()
+    @Inject(PAYMENT_EVENT_PUBLISHER)
+    private readonly paymentEventPublisher?: PaymentEventPublisher,
   ) {}
 
   /**
@@ -276,25 +191,35 @@ export class PaymentsService implements IPaymentFinalizationPort {
       const failureReason =
         metadata?.failureReason?.trim() || DEFAULT_CALLBACK_FAILURE_REASON;
 
-      const failedResult = await deps.db.transaction(async (tx) =>
-        this.handleFailedOutcome(paymentId, failureReason, tx),
-      );
+      const resolution = await deps.db.transaction(async (tx) => {
+        const failedResult = await this.handleFailedOutcome(
+          paymentId,
+          failureReason,
+          tx,
+        );
+        const enrichment = failedResult.applied
+          ? await this.loadNotificationEnrichment(failedResult.payment, tx)
+          : {};
+        return { failedResult, enrichment };
+      });
 
-      if (failedResult.applied) {
+      if (resolution.failedResult.applied) {
         this.emitPostCommitEvent({
           eventName: PAYMENT_EVENTS.FAILED,
           payload: {
-            paymentId: failedResult.payment.paymentId,
-            paymentReference: failedResult.payment.paymentReference,
-            customerId: failedResult.payment.customerId,
-            totalAmount: toMoney(failedResult.payment.totalAmount),
-            failureReason: failedResult.payment.failureReason ?? failureReason,
+            paymentId: resolution.failedResult.payment.paymentId,
+            paymentReference: resolution.failedResult.payment.paymentReference,
+            customerId: resolution.failedResult.payment.customerId,
+            totalAmount: toMoney(resolution.failedResult.payment.totalAmount),
+            failureReason:
+              resolution.failedResult.payment.failureReason ?? failureReason,
             failedAt: occurredAt,
+            ...resolution.enrichment,
           },
         });
       }
 
-      return failedResult;
+      return resolution.failedResult;
     }
 
     const resolution = await deps.db.transaction(async (tx) => {
@@ -382,6 +307,11 @@ export class PaymentsService implements IPaymentFinalizationPort {
         );
       }
 
+      const enrichment = await this.loadNotificationEnrichment(
+        updatedPayment,
+        tx,
+      );
+
       const event: OutcomePostCommitEvent = {
         eventName: PAYMENT_EVENTS.COMPLETED,
         payload: {
@@ -393,6 +323,7 @@ export class PaymentsService implements IPaymentFinalizationPort {
           serviceFee: toMoney(updatedPayment.serviceFee),
           totalAmount: toMoney(updatedPayment.totalAmount),
           completedAt: occurredAt,
+          ...enrichment,
         },
       };
 
@@ -431,25 +362,36 @@ export class PaymentsService implements IPaymentFinalizationPort {
     }
 
     const failedAt = new Date();
-    const result = await deps.db.transaction(async (innerTx) =>
-      this.applyFailedOutcomeInTx(deps, paymentId, normalizedReason, innerTx),
-    );
+    const resolution = await deps.db.transaction(async (innerTx) => {
+      const outcomeResult = await this.applyFailedOutcomeInTx(
+        deps,
+        paymentId,
+        normalizedReason,
+        innerTx,
+      );
+      const enrichment = outcomeResult.applied
+        ? await this.loadNotificationEnrichment(outcomeResult.payment, innerTx)
+        : {};
+      return { outcomeResult, enrichment };
+    });
 
-    if (result.applied) {
+    if (resolution.outcomeResult.applied) {
       this.emitPostCommitEvent({
         eventName: PAYMENT_EVENTS.FAILED,
         payload: {
-          paymentId: result.payment.paymentId,
-          paymentReference: result.payment.paymentReference,
-          customerId: result.payment.customerId,
-          totalAmount: toMoney(result.payment.totalAmount),
-          failureReason: result.payment.failureReason ?? normalizedReason,
+          paymentId: resolution.outcomeResult.payment.paymentId,
+          paymentReference: resolution.outcomeResult.payment.paymentReference,
+          customerId: resolution.outcomeResult.payment.customerId,
+          totalAmount: toMoney(resolution.outcomeResult.payment.totalAmount),
+          failureReason:
+            resolution.outcomeResult.payment.failureReason ?? normalizedReason,
           failedAt,
+          ...resolution.enrichment,
         },
       });
     }
 
-    return result;
+    return resolution.outcomeResult;
   }
 
   /**
@@ -478,10 +420,16 @@ export class PaymentsService implements IPaymentFinalizationPort {
 
     const deps = this.requireOutcomeDependencies();
     const activeTx = tx as DrizzleTx;
-    const lockedPayment = await deps.paymentRepository.findById(
-      input.payment.paymentId,
-      activeTx,
-    );
+    const lockedPayment =
+      typeof deps.paymentRepository.findForUpdate === 'function'
+        ? await deps.paymentRepository.findForUpdate(
+            input.payment.paymentId,
+            activeTx,
+          )
+        : await deps.paymentRepository.findById(
+            input.payment.paymentId,
+            activeTx,
+          );
     if (!lockedPayment) {
       throw new NotFoundException(
         `Payment "${input.payment.paymentId}" was not found`,
@@ -558,17 +506,16 @@ export class PaymentsService implements IPaymentFinalizationPort {
       activeTx,
     );
     if (!updatedPayment) {
-      const latest = await deps.paymentRepository.findById(
-        lockedPayment.paymentId,
-        activeTx,
+      throw new ConflictException(
+        'Concurrent payment state modification detected',
       );
-      return {
-        paymentStatus: latest?.status ?? lockedPayment.status,
-        alreadyFinalized: true,
-      };
     }
 
-    this.emitPostCommitEvent({
+    const enrichment = await this.loadNotificationEnrichment(
+      updatedPayment,
+      activeTx,
+    );
+    const event: OutcomePostCommitEvent = {
       eventName: PAYMENT_EVENTS.COMPLETED,
       payload: {
         paymentId: updatedPayment.paymentId,
@@ -579,12 +526,19 @@ export class PaymentsService implements IPaymentFinalizationPort {
         serviceFee: toMoney(updatedPayment.serviceFee),
         totalAmount: toMoney(updatedPayment.totalAmount),
         completedAt: input.confirmedAt,
+        ...enrichment,
       },
-    });
+    };
+    const publishPostCommitEvent = () => this.emitPostCommitEvent(event);
+
+    if (!input.deferEventPublish) {
+      publishPostCommitEvent();
+    }
 
     return {
       paymentStatus: updatedPayment.status,
       alreadyFinalized: false,
+      ...(input.deferEventPublish ? { publishPostCommitEvent } : {}),
     };
   }
 
@@ -608,30 +562,47 @@ export class PaymentsService implements IPaymentFinalizationPort {
       };
     }
 
+    const activeTx = tx as DrizzleTx;
     const outcome = await this.handleFailedOutcome(
       input.payment.paymentId,
       input.customerSafeReason,
-      tx as DrizzleTx,
+      activeTx,
     );
 
-    if (outcome.applied) {
-      this.emitPostCommitEvent({
-        eventName: PAYMENT_EVENTS.FAILED,
-        payload: {
-          paymentId: outcome.payment.paymentId,
-          paymentReference: outcome.payment.paymentReference,
-          customerId: outcome.payment.customerId,
-          totalAmount: toMoney(outcome.payment.totalAmount),
-          failureReason:
-            outcome.payment.failureReason ?? input.customerSafeReason,
-          failedAt: input.failedAt,
-        },
-      });
+    if (!outcome.applied) {
+      return {
+        paymentStatus: outcome.payment.status,
+        alreadyFinalized: true,
+      };
+    }
+
+    const enrichment = await this.loadNotificationEnrichment(
+      outcome.payment,
+      activeTx,
+    );
+    const event: OutcomePostCommitEvent = {
+      eventName: PAYMENT_EVENTS.FAILED,
+      payload: {
+        paymentId: outcome.payment.paymentId,
+        paymentReference: outcome.payment.paymentReference,
+        customerId: outcome.payment.customerId,
+        totalAmount: toMoney(outcome.payment.totalAmount),
+        failureReason:
+          outcome.payment.failureReason ?? input.customerSafeReason,
+        failedAt: input.failedAt,
+        ...enrichment,
+      },
+    };
+    const publishPostCommitEvent = () => this.emitPostCommitEvent(event);
+
+    if (!input.deferEventPublish) {
+      publishPostCommitEvent();
     }
 
     return {
       paymentStatus: outcome.payment.status,
-      alreadyFinalized: !outcome.applied,
+      alreadyFinalized: false,
+      ...(input.deferEventPublish ? { publishPostCommitEvent } : {}),
     };
   }
 
@@ -727,7 +698,22 @@ export class PaymentsService implements IPaymentFinalizationPort {
   async inquire(
     dto: BillInquiryDto,
     now: Date = new Date(),
+    actor?: AuthenticatedUser,
   ): Promise<BillInquiryPreviewDto> {
+    if (actor && this.userRepository) {
+      const liveUser = await this.userRepository.findById(actor.userId);
+      if (!liveUser) {
+        throw new UnauthorizedException(
+          'Authenticated user account no longer exists',
+        );
+      }
+      if (isAccountBlocked(liveUser, now)) {
+        throw new ForbiddenException(
+          'Account is blocked and cannot perform bill inquiries',
+        );
+      }
+    }
+
     const parsed = billInquiryDtoSchema.safeParse(dto);
     if (!parsed.success) {
       const message =
@@ -961,21 +947,98 @@ export class PaymentsService implements IPaymentFinalizationPort {
     };
   }
 
+  private async loadNotificationEnrichment(
+    payment: Payment,
+    tx?: DbExecutor,
+  ): Promise<PaymentNotificationEnrichment> {
+    let customerMobile: string | null | undefined;
+    let customerEmail: string | null | undefined;
+    let billerName: string | undefined;
+
+    if (
+      this.userRepository &&
+      typeof this.userRepository.findById === 'function' &&
+      payment.agentId === null
+    ) {
+      try {
+        const user = await this.userRepository.findById(payment.customerId, tx);
+        if (user) {
+          customerMobile = user.phoneNumber;
+          customerEmail = user.email;
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Failed to load customer contact for notification enrichment on payment ${payment.paymentReference}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    if (
+      this.billerServiceRepository &&
+      typeof this.billerServiceRepository.findById === 'function' &&
+      this.billerCatalogService &&
+      typeof this.billerCatalogService.getBiller === 'function'
+    ) {
+      try {
+        const service = await this.billerServiceRepository.findById(
+          payment.serviceId,
+          tx,
+        );
+        if (service) {
+          const biller = await this.billerCatalogService.getBiller(
+            service.billerId,
+            tx,
+          );
+          if (biller?.name) {
+            billerName = biller.name;
+          }
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Failed to load biller name for notification enrichment on payment ${payment.paymentReference}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    return {
+      ...(billerName !== undefined ? { billerName } : {}),
+      ...(customerMobile !== undefined ? { customerMobile } : {}),
+      ...(customerEmail !== undefined ? { customerEmail } : {}),
+    };
+  }
+
   private emitPostCommitEvent(event: OutcomePostCommitEvent): void {
-    if (!this.eventEmitter) {
+    if (!this.paymentEventPublisher && !this.eventEmitter) {
       this.logger.warn(
-        `EventEmitter2 is not configured; skipped post-commit event "${event.eventName}" for payment ${event.payload.paymentReference}`,
+        `No event publisher or EventEmitter2 configured; skipped post-commit event "${event.eventName}" for payment ${event.payload.paymentReference}`,
       );
       return;
     }
 
-    try {
-      this.eventEmitter.emit(event.eventName, event.payload);
-    } catch (error) {
-      this.logger.error(
-        `Post-commit event "${event.eventName}" emission failed for payment ${event.payload.paymentReference}`,
-        error instanceof Error ? error.stack : String(error),
-      );
+    if (this.paymentEventPublisher) {
+      try {
+        if (event.eventName === PAYMENT_EVENTS.COMPLETED) {
+          this.paymentEventPublisher.publishCompleted(event.payload);
+        } else {
+          this.paymentEventPublisher.publishFailed(event.payload);
+        }
+      } catch (error) {
+        this.logger.error(
+          `Post-commit PaymentEventPublisher failed for "${event.eventName}" (${event.payload.paymentReference})`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+
+    if (this.eventEmitter) {
+      try {
+        this.eventEmitter.emit(event.eventName, event.payload);
+      } catch (error) {
+        this.logger.error(
+          `Post-commit EventEmitter2 failed for "${event.eventName}" (${event.payload.paymentReference})`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
     }
   }
 }

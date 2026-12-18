@@ -984,6 +984,15 @@ export class WalletsService {
       );
     }
 
+    await this.assertFinalizedPaymentOwnership(
+      validWalletId,
+      validTriggerId,
+      canonicalTotal,
+      canonicalFee,
+      canonicalCommission,
+      tx,
+    );
+
     const previousBalances = await this.ledgerEntryRepository.computeBalances(
       validWalletId,
       tx,
@@ -1338,6 +1347,82 @@ export class WalletsService {
       throw new ConflictException(
         `${mode === 'finalize' ? 'Finalization' : 'Release'} amount (${expectedAmount}) does not match original hold amount (${originalHoldAmount})`,
       );
+    }
+  }
+
+  private async assertFinalizedPaymentOwnership(
+    walletId: string,
+    triggerId: string,
+    totalAmount: string,
+    feeAmount: string,
+    agentCommission: string,
+    tx: DrizzleTx,
+  ): Promise<void> {
+    const triggerEntries =
+      await this.ledgerEntryRepository.findByWalletAndTrigger(
+        walletId,
+        triggerId,
+        tx,
+      );
+
+    const expectedBillAmount = subtractMoney(totalAmount, feeAmount);
+    const debitEntry = triggerEntries.find(
+      (entry) => entry.entryType === 'Debit',
+    );
+    if (!debitEntry) {
+      throw new ConflictException(
+        'No finalized payment debit found for this wallet and trigger',
+      );
+    }
+
+    const actualDebit = subtractMoney('0.00', debitEntry.amount);
+    if (compareMoney(actualDebit, expectedBillAmount) !== 0) {
+      throw new ConflictException(
+        `Finalized debit amount (${actualDebit}) does not match expected bill amount (${expectedBillAmount})`,
+      );
+    }
+
+    if (isPositiveMoney(feeAmount)) {
+      const feeEntry = triggerEntries.find(
+        (entry) => entry.entryType === 'Fee',
+      );
+      if (!feeEntry) {
+        throw new ConflictException(
+          'No finalized service fee entry found for this wallet and trigger',
+        );
+      }
+      const actualFee = subtractMoney('0.00', feeEntry.amount);
+      if (compareMoney(actualFee, feeAmount) !== 0) {
+        throw new ConflictException(
+          `Finalized fee amount (${actualFee}) does not match expected fee amount (${feeAmount})`,
+        );
+      }
+    }
+
+    if (isPositiveMoney(agentCommission)) {
+      const positiveCommission = triggerEntries.find(
+        (entry) =>
+          entry.entryType === 'Commission' && isPositiveMoney(entry.amount),
+      );
+      if (!positiveCommission) {
+        throw new ConflictException(
+          'No credited agent commission entry found for this wallet and trigger',
+        );
+      }
+      if (compareMoney(positiveCommission.amount, agentCommission) !== 0) {
+        throw new ConflictException(
+          `Credited agent commission (${toMoney(positiveCommission.amount)}) does not match expected reversal (${agentCommission})`,
+        );
+      }
+      const existingReversal = triggerEntries.some(
+        (entry) =>
+          entry.entryType === 'Commission' && !isPositiveMoney(entry.amount),
+      );
+      if (existingReversal) {
+        throw new ConflictException(
+          'Agent commission has already been reversed for this wallet and trigger',
+        );
+      }
     }
   }
 

@@ -57,6 +57,10 @@ import {
 } from '../../biller-catalog/repositories/catalog-meta.repository.js';
 import { AquaCoAdapter } from '../../biller-integration/adapters/aquaco/aquaco.adapter.js';
 import { ElectroCoAdapter } from '../../biller-integration/adapters/electroco/electroco.adapter.js';
+import {
+  DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
+  DEFAULT_ELECTROCO_V2_CONFIG,
+} from '../../biller-integration/adapters/electroco/electroco.config.js';
 import { BillerAdapterFactory } from '../../biller-integration/factory/biller-adapter.factory.js';
 import { BillerAdapterRepository } from '../../biller-integration/repositories/biller-adapter.repository.js';
 import { FeeRuleRepository } from '../../fees-commissions/repositories/fee-rule.repository.js';
@@ -78,6 +82,7 @@ describe('POST /payments (e2e)', () => {
   const customerWalletId = '00000000-0000-4000-8000-000000004101';
   const agentId = '00000000-0000-4000-8000-000000003102';
   const agentWalletId = '00000000-0000-4000-8000-000000004102';
+  const adminId = '00000000-0000-4000-8000-000000003103';
 
   const billersStore = new Map<string, Biller>();
   const servicesStore = new Map<string, BillerService>();
@@ -389,6 +394,18 @@ describe('POST /payments (e2e)', () => {
       blockedUntil: null,
       createdAt: now,
     });
+    usersStore.set(adminId, {
+      userId: adminId,
+      email: 'admin.e2e@paylink.eg',
+      passwordHash: 'hashed',
+      fullName: 'E2E Admin',
+      phoneNumber: '+201007778899',
+      role: 'Admin',
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: now,
+    });
 
     walletsById.set(customerWalletId, {
       walletId: customerWalletId,
@@ -418,6 +435,7 @@ describe('POST /payments (e2e)', () => {
   beforeAll(async () => {
     mockElectroCo = await createElectroCoMockServer({
       timeoutDelayMs: 1_500,
+      signingSecret: DEFAULT_DEV_ELECTROCO_V2_SIGNING_SECRET,
     });
     mockAquaCo = await createAquaCoMockServer({
       defaultDelayMs: 0,
@@ -588,6 +606,7 @@ describe('POST /payments (e2e)', () => {
         new ElectroCoAdapter({
           billerId: config.billerId,
           httpClient: getHttpClient({ timeoutMs: 250 }),
+          config: DEFAULT_ELECTROCO_V2_CONFIG,
         }),
     );
     adapterFactory.registerCreator(
@@ -616,7 +635,7 @@ describe('POST /payments (e2e)', () => {
 
     customerToken = sign(customerId, Role.Customer);
     agentToken = sign(agentId, Role.Agent);
-    adminToken = sign(randomUUID(), Role.Admin);
+    adminToken = sign(adminId, Role.Admin);
   });
 
   beforeEach(() => {

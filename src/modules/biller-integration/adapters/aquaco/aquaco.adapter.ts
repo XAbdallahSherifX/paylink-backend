@@ -8,7 +8,10 @@ import {
   type BillerRequeryResult,
 } from '../../dto/biller-result.dto.js';
 import { toCanonicalEgpAmount } from '../../dto/egp-money.schema.js';
-import { mapHttpStatusToCanonicalError } from '../../errors/biller-error-mapper.js';
+import {
+  mapHttpStatusToCanonicalError,
+  sanitizeRawBillerErrorCode,
+} from '../../errors/biller-error-mapper.js';
 import {
   CANONICAL_BILLER_ERROR_CODES,
   CANONICAL_ERROR_MESSAGES,
@@ -94,6 +97,32 @@ export class AquaCoAdapter extends BaseLiveBillerAdapter {
       response.body,
       response.statusCode >= 200 && response.statusCode < 300,
     );
+
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      const rawAuthCode =
+        envelope?.fault?.detailErrorCode ??
+        envelope?.fault?.faultCode ??
+        (envelope?.firstPayloadElement
+          ? getChildText(
+              envelope.firstPayloadElement,
+              'ErrorCode',
+              'RejectionCode',
+              'FaultCode',
+            )
+          : null);
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawAuthCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
 
     if (envelope?.fault) {
       return this.mapInquiryFault(envelope.fault, response.statusCode);
@@ -231,6 +260,33 @@ export class AquaCoAdapter extends BaseLiveBillerAdapter {
       response.statusCode >= 200 && response.statusCode < 300,
     );
 
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      const rawAuthCode =
+        envelope?.fault?.detailErrorCode ??
+        envelope?.fault?.faultCode ??
+        (envelope?.firstPayloadElement
+          ? getChildText(
+              envelope.firstPayloadElement,
+              'ErrorCode',
+              'RejectionCode',
+              'FaultCode',
+            )
+          : null);
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference: input.paymentReference,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawAuthCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
+
     if (envelope?.fault) {
       return this.mapTransactionFault(
         input.paymentReference,
@@ -362,12 +418,56 @@ export class AquaCoAdapter extends BaseLiveBillerAdapter {
       response.statusCode >= 200 && response.statusCode < 300,
     );
 
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      const rawAuthCode =
+        envelope?.fault?.detailErrorCode ??
+        envelope?.fault?.faultCode ??
+        (envelope?.firstPayloadElement
+          ? getChildText(
+              envelope.firstPayloadElement,
+              'ErrorCode',
+              'RejectionCode',
+              'FaultCode',
+            )
+          : null);
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawAuthCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
+
     if (envelope?.fault) {
-      return this.mapTransactionFault(
+      const mappedFault = this.mapTransactionFault(
         paymentReference,
         envelope.fault,
         response.statusCode,
       );
+      if (
+        mappedFault.status === BILLER_RESULT_STATUS.Refused &&
+        mappedFault.canonicalErrorCode ===
+          CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+      ) {
+        return {
+          status: BILLER_RESULT_STATUS.NotFound,
+          paymentReference,
+          canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+          customerSafeReason:
+            CANONICAL_ERROR_MESSAGES[
+              CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+            ],
+          rawBillerErrorCode: mappedFault.rawBillerErrorCode,
+        };
+      }
+      return mappedFault;
     }
 
     if (response.statusCode >= 500 || response.statusCode === 429) {
@@ -399,19 +499,18 @@ export class AquaCoAdapter extends BaseLiveBillerAdapter {
         null
       : null;
 
-    if (
-      response.statusCode === 404 ||
-      opStatus === 'NOT_FOUND'
-    ) {
+    if (response.statusCode === 404 || opStatus === 'NOT_FOUND') {
       const mapped = this.errorMapper.map(
         rawErrorCode ?? 'ERR_PAYMENT_NOT_FOUND',
       );
       return {
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference,
-        billerTransactionId,
-        canonicalErrorCode: mapped.canonicalCode,
-        customerSafeReason: mapped.customerSafeReason,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+          ],
         rawBillerErrorCode: mapped.rawBillerErrorCode,
       };
     }
@@ -423,6 +522,21 @@ export class AquaCoAdapter extends BaseLiveBillerAdapter {
       const mapped = this.errorMapper.map(
         rawErrorCode ?? `HTTP_${response.statusCode}`,
       );
+      if (
+        mapped.canonicalCode ===
+        CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+      ) {
+        return {
+          status: BILLER_RESULT_STATUS.NotFound,
+          paymentReference,
+          canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+          customerSafeReason:
+            CANONICAL_ERROR_MESSAGES[
+              CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+            ],
+          rawBillerErrorCode: mapped.rawBillerErrorCode,
+        };
+      }
       return {
         status: BILLER_RESULT_STATUS.Refused,
         paymentReference,
@@ -537,7 +651,13 @@ export class AquaCoAdapter extends BaseLiveBillerAdapter {
       return true;
     }
 
-    return httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429;
+    return (
+      httpStatus >= 400 &&
+      httpStatus < 500 &&
+      httpStatus !== 429 &&
+      httpStatus !== 401 &&
+      httpStatus !== 403
+    );
   }
 
   private mapInquiryFault(

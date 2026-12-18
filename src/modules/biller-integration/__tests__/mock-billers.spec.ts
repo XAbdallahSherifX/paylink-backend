@@ -15,6 +15,7 @@ import { parseNetCoResultCsv } from '../adapters/netco/netco.csv.js';
 import { TopUpNetAdapter } from '../adapters/topupnet/topupnet.adapter.js';
 import { DEFAULT_TOPUPNET_CONFIG } from '../adapters/topupnet/topupnet.config.js';
 import { BILLER_RESULT_STATUS } from '../dto/biller-result.dto.js';
+import { topUpNetCallbackDtoSchema } from '../dto/topupnet-callback.dto.js';
 import { CANONICAL_BILLER_ERROR_CODES } from '../errors/biller-error.types.js';
 import { BillerHttpClientRegistry } from '../http/biller-http-client.registry.js';
 
@@ -65,7 +66,7 @@ async function startCallbackReceiver(): Promise<{
   const addr = server.address() as AddressInfo;
 
   return {
-    url: `http://127.0.0.1:${addr.port}/webhooks/topupnet`,
+    url: `http://127.0.0.1:${addr.port}/callbacks/topupnet`,
     received,
     waitForCount(count: number, timeoutMs = 2_000): Promise<void> {
       if (received.length >= count) {
@@ -169,6 +170,10 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
       httpClient: client,
     });
 
+    // Reset mock counters before verifying wire counts
+    electroServer.reset();
+    expect(electroServer.getRequestCount()).toBe(0);
+
     // 1. Inquiry immediate success
     const inquiry = await adapter.inquire({
       billerId: 'biller-electroco',
@@ -223,7 +228,7 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
       rawBillerErrorCode: 'ELC_DUPLICATE_PAYMENT',
     });
 
-    // 5. Hard Case 2 deterministic timeout trigger
+    // 5. Hard Case 2 deterministic timeout trigger (must send strictly 1 wire request)
     const timedOut = await adapter.pay({
       paymentReference: 'PAY-E2E-ELC-TIMEOUT',
       idempotencyKey: 'idem-e2e-elc-timeout',
@@ -237,6 +242,25 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
       status: BILLER_RESULT_STATUS.Timeout,
       paymentReference: 'PAY-E2E-ELC-TIMEOUT',
       canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.BILLER_TIMEOUT,
+    });
+
+    // Server-side wire request counters (local handle + /__mock/stats HTTP endpoint)
+    expect(electroServer.getRequestCount()).toBe(5);
+    expect(
+      electroServer.getRequestCount({
+        method: 'POST',
+        pathPrefix: '/v2/transactions/settle',
+      }),
+    ).toBe(3);
+    const statsRes = await fetch(`${electroServer.baseUrl}/__mock/stats`);
+    expect(statsRes.status).toBe(200);
+    const statsBody = (await statsRes.json()) as {
+      service: string;
+      totalRequests: number;
+    };
+    expect(statsBody).toMatchObject({
+      service: 'electroco-mock',
+      totalRequests: 5,
     });
   });
 
@@ -355,7 +379,8 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
       },
     });
 
-    // 1. Normal async payment -> Accepted + 1 valid HMAC-signed CONFIRMED callback
+    // 1. Normal async payment -> Accepted + 1 valid HMAC-signed { result: 'success' } callback
+    topUpServer.reset();
     const accepted = await adapter.pay({
       paymentReference: 'PAY-E2E-TUN-1',
       idempotencyKey: 'idem-e2e-tun-1',
@@ -373,10 +398,37 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
 
     await callbackReceiver.waitForCount(1);
     const firstCb = callbackReceiver.received[0]!;
-    expect(firstCb.parsed.paymentReference).toBe('PAY-E2E-TUN-1');
-    expect(firstCb.parsed.status).toBe('CONFIRMED');
+    expect(topUpNetCallbackDtoSchema.parse(firstCb.parsed)).toEqual({
+      paymentReference: 'PAY-E2E-TUN-1',
+      result: 'success',
+      billerTransactionId: expect.stringMatching(/^TUN-TXN-\d+$/),
+    });
     expect(
       adapter.verifyCallbackSignature(firstCb.headers, firstCb.rawBody),
+    ).toBe(true);
+
+    // 1b. Async refusal trigger -> Accepted + valid HMAC-signed { result: 'failed', errorCode } callback
+    callbackReceiver.received.length = 0;
+    const asyncRefuseAccepted = await adapter.pay({
+      paymentReference: 'PAY-E2E-TUN-ASYNC_FAIL-1',
+      idempotencyKey: 'idem-e2e-tun-fail-1',
+      billerId: 'biller-topupnet',
+      serviceId: 'svc-mobile',
+      customerIdentifier: '+201000000500',
+      amount: '40.00',
+      currency: 'EGP',
+    });
+    expect(asyncRefuseAccepted.status).toBe(BILLER_RESULT_STATUS.Accepted);
+    await callbackReceiver.waitForCount(1);
+    const failCb = callbackReceiver.received[0]!;
+    expect(topUpNetCallbackDtoSchema.parse(failCb.parsed)).toEqual({
+      paymentReference: 'PAY-E2E-TUN-ASYNC_FAIL-1',
+      result: 'failed',
+      billerTransactionId: expect.stringMatching(/^TUN-TXN-\d+$/),
+      errorCode: 'TUN_LINE_SUSPENDED',
+    });
+    expect(
+      adapter.verifyCallbackSignature(failCb.headers, failCb.rawBody),
     ).toBe(true);
 
     // 2. Hard Case 6: Duplicate callbacks trigger -> emits 2 identical valid HMAC-signed callbacks
@@ -397,6 +449,9 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
     expect(callbackReceiver.received[0]!.rawBody).toBe(
       callbackReceiver.received[1]!.rawBody,
     );
+    expect(
+      topUpNetCallbackDtoSchema.parse(callbackReceiver.received[0]!.parsed).result,
+    ).toBe('success');
     expect(
       adapter.verifyCallbackSignature(
         callbackReceiver.received[0]!.headers,
@@ -534,5 +589,7 @@ describe('Mock Biller Servers & Fixtures — End-to-End Adapter Integration', ()
 
     const aquaRes = await slowAquaPromise;
     expect(aquaRes.status).toBe(BILLER_RESULT_STATUS.Timeout);
+    expect(aquaServer.getRequestCount()).toBeGreaterThanOrEqual(1);
+    expect(topUpServer.getRequestCount()).toBeGreaterThanOrEqual(1);
   });
 });

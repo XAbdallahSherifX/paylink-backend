@@ -2,12 +2,22 @@ import http from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 
+export interface RecordedMockRequest {
+  readonly method: string;
+  readonly pathname: string;
+}
+
 export interface MockBillerServerHandle {
   readonly name: string;
   readonly host: string;
   readonly port: number;
   readonly baseUrl: string;
   readonly reset: () => void;
+  readonly getRequestCount: (filter?: {
+    readonly method?: string;
+    readonly pathPrefix?: string;
+  }) => number;
+  readonly getRequests: () => readonly RecordedMockRequest[];
   readonly close: () => Promise<void>;
 }
 
@@ -182,8 +192,28 @@ export async function startMockHttpServer(params: {
 }): Promise<MockBillerServerHandle> {
   const host = params.host ?? '127.0.0.1';
   const requestedPort = params.port ?? 0;
+  const recordedRequests: RecordedMockRequest[] = [];
 
   const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://localhost');
+    const pathname = reqUrl.pathname;
+    const method = (req.method ?? 'GET').toUpperCase();
+
+    if (method === 'GET' && pathname === '/__mock/stats') {
+      sendJson(res, 200, {
+        service: params.name,
+        totalRequests: recordedRequests.length,
+        requests: [...recordedRequests],
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/__mock/reset') {
+      recordedRequests.length = 0;
+    } else if (pathname !== '/health' && !pathname.startsWith('/__mock/')) {
+      recordedRequests.push({ method, pathname });
+    }
+
     params.handler(req, res).catch((err: unknown) => {
       const message =
         err instanceof Error ? err.message : 'Mock server internal error';
@@ -213,8 +243,28 @@ export async function startMockHttpServer(params: {
         clearTimeout(timer);
       }
       params.activeTimers.clear();
+      recordedRequests.length = 0;
       params.onReset();
     },
+    getRequestCount: (filter) => {
+      if (!filter) {
+        return recordedRequests.length;
+      }
+      const methodFilter = filter.method?.toUpperCase();
+      return recordedRequests.filter((entry) => {
+        if (methodFilter && entry.method !== methodFilter) {
+          return false;
+        }
+        if (
+          filter.pathPrefix &&
+          !entry.pathname.startsWith(filter.pathPrefix)
+        ) {
+          return false;
+        }
+        return true;
+      }).length;
+    },
+    getRequests: () => [...recordedRequests],
     async close(): Promise<void> {
       for (const timer of params.activeTimers) {
         clearTimeout(timer);

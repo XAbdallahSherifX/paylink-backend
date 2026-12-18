@@ -8,7 +8,10 @@ import {
   MAX_AUDIT_SNAPSHOT_DEPTH,
   MAX_AUDIT_TARGET_ENTITY_LENGTH,
 } from '../constants/audit.constants.js';
-import { redactAuditSnapshot } from '../utils/audit-redactor.util.js';
+import {
+  redactAuditSnapshot,
+  redactAuditString,
+} from '../utils/audit-redactor.util.js';
 
 export type AuditJsonPrimitive = string | number | boolean | null;
 export type AuditJsonValue =
@@ -245,7 +248,8 @@ export const auditReasonSchema = z
   .max(
     MAX_AUDIT_REASON_LENGTH,
     `reason must not exceed ${MAX_AUDIT_REASON_LENGTH} characters`,
-  );
+  )
+  .transform((reason) => redactAuditString(reason));
 
 /**
  * Validates, defensively deep-clones, and redacts sensitive data from JSONB

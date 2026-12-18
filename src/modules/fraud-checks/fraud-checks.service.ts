@@ -20,16 +20,20 @@ export class FraudChecksService {
     velocityRule: VelocityRule,
   ) {
     blockedAccountRule
+      .setNext(velocityRule)
       .setNext(singleLimitRule)
-      .setNext(dailyLimitRule)
-      .setNext(velocityRule);
+      .setNext(dailyLimitRule);
 
     this.ruleChain = blockedAccountRule;
   }
 
   /**
    * Executes the full fraud and spending-limit validation chain in strict
-   * order: BlockedAccountRule -> SingleLimitRule -> DailyLimitRule -> VelocityRule.
+   * order: BlockedAccountRule -> VelocityRule -> SingleLimitRule -> DailyLimitRule.
+   *
+   * Velocity runs immediately after BlockedAccountRule so rapid bursts of
+   * out-of-bounds or over-limit attempts still trigger the 10-minute velocity
+   * block rather than bypassing rate controls (FR-19).
    *
    * Returns a structured pass/fail result so callers can persist `Rejected`
    * payment records, velocity account blocks, and audit logs atomically inside

@@ -9,6 +9,18 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import {
+  ApiBadRequestResponse,
+  ApiForbiddenResponse,
+  ApiHeader,
+  ApiNotFoundResponse,
+  ApiOkResponse,
+  ApiOperation,
+  ApiSecurity,
+  ApiTags,
+  ApiUnauthorizedResponse,
+} from '@nestjs/swagger';
+import { SWAGGER_TOPUPNET_HMAC_AUTH_NAME } from '../../../common/swagger/setup-swagger.js';
+import {
   topUpNetCallbackDtoSchema,
   type TopUpNetCallbackDto,
 } from '../dto/topupnet-callback.dto.js';
@@ -33,6 +45,7 @@ import {
  * - Unknown `paymentReference` -> `404 Not Found`
  * - Processed, `DuplicateIgnored`, or `ConflictingIgnored` -> `200 OK`
  */
+@ApiTags('Biller Callbacks')
 @Controller('callbacks')
 export class BillerCallbacksController {
   constructor(
@@ -43,6 +56,20 @@ export class BillerCallbacksController {
   @Public()
   @UseGuards(TopUpNetHmacGuard)
   @HttpCode(HttpStatus.OK)
+  @ApiSecurity(SWAGGER_TOPUPNET_HMAC_AUTH_NAME)
+  @ApiOperation({
+    summary: 'Receive TopUpNet asynchronous HMAC-authenticated callback webhook',
+  })
+  @ApiHeader({
+    name: 'X-PayLink-Signature',
+    required: true,
+    description: 'Hex HMAC-SHA256 signature computed over the exact raw request body.',
+  })
+  @ApiOkResponse({ description: 'Callback processed or idempotently ignored (`Processed`, `DuplicateIgnored`, or `ConflictingIgnored`).' })
+  @ApiBadRequestResponse({ description: 'Malformed callback payload.' })
+  @ApiUnauthorizedResponse({ description: 'Missing or invalid HMAC signature.' })
+  @ApiForbiddenResponse({ description: 'Payment belongs to another biller.' })
+  @ApiNotFoundResponse({ description: 'Payment reference not found.' })
   async handleTopUpNetCallback(
     @Req() req: TopUpNetCallbackHttpRequest,
     @Body({ schema: topUpNetCallbackDtoSchema }) dto: TopUpNetCallbackDto,

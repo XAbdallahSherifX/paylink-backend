@@ -23,7 +23,8 @@ import {
 } from 'vitest';
 import { AppModule } from '../../../app.module.js';
 import { Role } from '../../../common/enums/role.enum.js';
-import type { PaymentStatus } from '../../../database/schema/index.js';
+import type { PaymentStatus, User } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletTopUpRepository } from '../../accounts-wallet/repositories/wallet-topup.repository.js';
 import {
   BillerRepository,
@@ -103,6 +104,22 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
 
   let activeBillers: BillerWithServices[] = [];
   let dailyPaymentRows: DailyPaymentReportRow[] = [];
+  const testUsers = new Map<string, User>();
+
+  function makeActiveUser(userId: string, role: Role): User {
+    return {
+      userId,
+      fullName: `${role} User`,
+      phoneNumber: '+201000000001',
+      email: `${role.toLowerCase()}@paylink.eg`,
+      passwordHash: 'hashed',
+      role,
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: new Date('2026-12-01T00:00:00.000Z'),
+    };
+  }
 
   const billerRepository = {
     findActiveWithServices: vi.fn(async () => activeBillers),
@@ -138,6 +155,10 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
       .useValue(billerRepository)
       .overrideProvider(WalletTopUpRepository)
       .useValue(walletTopUpRepository)
+      .overrideProvider(UserRepository)
+      .useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .compile();
 
     app = moduleRef.createNestApplication();
@@ -147,13 +168,15 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    signToken = (sub: string, role: Role) =>
-      new JwtSigner({
+    signToken = (sub: string, role: Role) => {
+      testUsers.set(sub, makeActiveUser(sub, role));
+      return new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
       }).sign({ sub, role });
+    };
   });
 
   beforeEach(() => {
@@ -161,6 +184,7 @@ describe('GET /admin/reports/daily-totals (FR-28 — Admin Daily Operational Tot
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-23T12:00:00.000Z'));
 
+    testUsers.clear();
     adminToken = signToken(randomUUID(), Role.Admin);
     customerToken = signToken(randomUUID(), Role.Customer);
     agentToken = signToken(randomUUID(), Role.Agent);

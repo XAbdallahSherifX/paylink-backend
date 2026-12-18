@@ -48,9 +48,11 @@ import {
   type Payment,
   type PaymentAttempt,
   type RefundRequest,
+  type User,
   type Wallet,
 } from '../../../database/schema/index.js';
 import { LedgerEntryRepository } from '../../accounts-wallet/repositories/ledger-entry.repository.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletRepository } from '../../accounts-wallet/repositories/wallet.repository.js';
 import { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
 import { AuditService } from '../../audit/audit.service.js';
@@ -206,7 +208,23 @@ describe('Post-Payment Workflows — Cross-Cutting E2E Regression Suite (Hard Ca
   const walletsById = new Map<string, Wallet>();
   const ledgerEntriesStore = new Map<string, LedgerEntry[]>();
   const auditLogsStore = new Map<string, AuditLog[]>();
+  const testUsers = new Map<string, User>();
   let notificationsStore: Notification[] = [];
+
+  function makeActiveUser(userId: string, role: Role): User {
+    return {
+      userId,
+      fullName: `${role} User`,
+      phoneNumber: '+201000000001',
+      email: `${role.toLowerCase()}@paylink.eg`,
+      passwordHash: 'hashed',
+      role,
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: BASE_TIME,
+    };
+  }
   let activeBillers: BillerWithServices[] = [];
 
   let txCounter = 0;
@@ -569,6 +587,10 @@ describe('Post-Payment Workflows — Cross-Cutting E2E Regression Suite (Hard Ca
       .useValue(refundRequestRepository)
       .overrideProvider(WalletRepository)
       .useValue(walletRepository)
+      .overrideProvider(UserRepository)
+      .useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .overrideProvider(LedgerEntryRepository)
       .useValue(ledgerEntryRepository)
       .overrideProvider(WalletsService)
@@ -605,13 +627,15 @@ describe('Post-Payment Workflows — Cross-Cutting E2E Regression Suite (Hard Ca
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,
     ).accessToken!;
-    signToken = (sub: string, role: Role) =>
-      new JwtSigner({
+    signToken = (sub: string, role: Role) => {
+      testUsers.set(sub, makeActiveUser(sub, role));
+      return new JwtSigner({
         key: accessToken.key,
         issuer: accessToken.issuer,
         audience: accessToken.audience,
         ttl: '15m',
       }).sign({ sub, role });
+    };
   });
 
   beforeEach(() => {

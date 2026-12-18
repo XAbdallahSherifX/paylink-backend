@@ -23,6 +23,7 @@ import {
 } from '../errors/biller-integration.errors.js';
 import { BillerHttpClient } from '../http/biller-http.client.js';
 import { BillerHttpClientRegistry } from '../http/biller-http-client.registry.js';
+import { loadBillerTimeoutMs } from '../http/biller-http.config.js';
 import type {
   BillerHttpTransport,
   BillerHttpTransportRequest,
@@ -805,6 +806,69 @@ describe('Biller Timeout Enforcement (Hard Case 2) & Concurrent Fault Isolation 
       }
 
       client.destroy();
+    });
+
+    it('issues strictly 1 outbound HTTP wire request (zero auto-retries) on 5xx, 429, network resets, and timeouts', async () => {
+      for (const statusCode of [500, 502, 503, 429]) {
+        const executeSpy = vi.fn(
+          async (): Promise<BillerHttpTransportResponse> => ({
+            statusCode,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ error: `HTTP_${statusCode}` }),
+          }),
+        );
+        const client = new BillerHttpClient(
+          `biller-${statusCode}`,
+          'http://biller.local',
+          { transport: { execute: executeSpy } },
+        );
+        const res = await client.post('/pay', { body: '{}' });
+        expect(res.statusCode).toBe(statusCode);
+        expect(executeSpy).toHaveBeenCalledTimes(1);
+        client.destroy();
+      }
+
+      const failSpy = vi.fn(async () => {
+        throw new BillerHttpNetworkError('biller-reset', 'socket hang up', 'ECONNRESET');
+      });
+      const resetClient = new BillerHttpClient('biller-reset', 'http://biller.local', {
+        transport: { execute: failSpy },
+      });
+      await expect(resetClient.post('/pay', { body: '{}' })).rejects.toThrow(
+        BillerHttpNetworkError,
+      );
+      expect(failSpy).toHaveBeenCalledTimes(1);
+      resetClient.destroy();
+
+      let wireCalls = 0;
+      const { server, baseUrl } = await startLocalServer((_req, _res) => {
+        wireCalls += 1;
+        // Hang until client timeout
+      });
+      const realTimeoutClient = new BillerHttpClient('real-once', baseUrl, {
+        timeoutMs: 80,
+      });
+      try {
+        await expect(realTimeoutClient.post('/pay', { body: '{}' })).rejects.toThrow(
+          BillerHttpTimeoutError,
+        );
+        expect(wireCalls).toBe(1);
+      } finally {
+        realTimeoutClient.destroy();
+        await closeLocalServer(server);
+      }
+    });
+
+    it('loads BILLER_TIMEOUT_MS config with default 10,000 ms, accepts valid overrides <= 10,000 ms, and rejects invalid values', () => {
+      expect(loadBillerTimeoutMs({})).toBe(10_000);
+      expect(loadBillerTimeoutMs({ BILLER_TIMEOUT_MS: '   ' })).toBe(10_000);
+      expect(loadBillerTimeoutMs({ BILLER_TIMEOUT_MS: '4500' })).toBe(4_500);
+
+      for (const bad of ['0', '-50', '10001', '12.5', 'abc']) {
+        expect(() => loadBillerTimeoutMs({ BILLER_TIMEOUT_MS: bad })).toThrow(
+          BillerConfigurationError,
+        );
+      }
     });
   });
 });

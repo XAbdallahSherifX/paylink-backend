@@ -176,7 +176,10 @@ export class LedgerEntryRepository {
           b.name::text AS biller_name,
           p.bill_amount::numeric(19, 2) AS bill_amount,
           p.service_fee::numeric(19, 2) AS service_fee,
-          COALESCE(p.total_amount, wt.amount, ABS(le.amount))::numeric(19, 2) AS total_amount,
+          CASE
+            WHEN le.entry_type = 'Commission' THEN ABS(le.amount)
+            ELSE COALESCE(p.total_amount, wt.amount, ABS(le.amount))
+          END::numeric(19, 2) AS total_amount,
           COALESCE(p.status::text, wt.status::text) AS status,
           p.failure_reason::text AS failure_reason,
           wt.source_type::text AS source_type,

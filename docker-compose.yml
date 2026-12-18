@@ -1,4 +1,48 @@
 services:
+  db-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: paylink-db-migrate
+    restart: "no"
+    command: ["node", "dist/database/migrate.js"]
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-paylink}:${POSTGRES_PASSWORD:-paylink_dev_pass}@postgres:5432/${POSTGRES_DB:-paylink_db}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  mock-billers:
+    build:
+      context: .
+      dockerfile: mock-billers/Dockerfile
+    container_name: paylink-mock-billers
+    ports:
+      - "${ELECTROCO_MOCK_PORT:-4001}:4001"
+      - "${AQUACO_MOCK_PORT:-4002}:4002"
+      - "${TOPUPNET_MOCK_PORT:-4003}:4003"
+    environment:
+      MOCK_BILLERS_HOST: "0.0.0.0"
+      ELECTROCO_MOCK_PORT: "4001"
+      AQUACO_MOCK_PORT: "4002"
+      TOPUPNET_MOCK_PORT: "4003"
+      AQUACO_LATENCY_MS: "${AQUACO_LATENCY_MS:-2500}"
+      MOCK_TIMEOUT_DELAY_MS: "${MOCK_TIMEOUT_DELAY_MS:-12000}"
+      TOPUPNET_CALLBACK_DELAY_MS: "${TOPUPNET_CALLBACK_DELAY_MS:-500}"
+      TOPUPNET_WEBHOOK_SECRET: "${TOPUPNET_WEBHOOK_SECRET:-paylink-dev-topupnet-webhook-secret}"
+      ELECTROCO_SIGNING_SECRET: "${ELECTROCO_SIGNING_SECRET:-paylink-dev-electroco-v2-signing-secret}"
+      TOPUPNET_CALLBACK_URL: "${TOPUPNET_CALLBACK_URL:-http://app:3000/callbacks/topupnet}"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"Promise.all([fetch('http://127.0.0.1:4001/health'),fetch('http://127.0.0.1:4002/health'),fetch('http://127.0.0.1:4003/health')]).then(r=>process.exit(r.every(x=>x.ok)?0:1)).catch(()=>process.exit(1))\""
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
   app:
     build:
       context: .
@@ -18,13 +62,41 @@ services:
       KAFKA_BROKERS: ${KAFKA_BROKERS:-kafka:9092}
       KAFKA_CLIENT_ID: ${KAFKA_CLIENT_ID:-paylink-backend}
       KAFKA_CONSUMER_GROUP_ID: ${KAFKA_CONSUMER_GROUP_ID:-paylink-notifications-consumer}
+      BILLER_TIMEOUT_MS: ${BILLER_TIMEOUT_MS:-10000}
+      AGENT_COMMISSION_RATE: ${AGENT_COMMISSION_RATE:-0.40}
+      ELECTROCO_BASE_URL: ${ELECTROCO_BASE_URL:-http://mock-billers:4001}
+      AQUACO_BASE_URL: ${AQUACO_BASE_URL:-http://mock-billers:4002/soap}
+      TOPUPNET_BASE_URL: ${TOPUPNET_BASE_URL:-http://mock-billers:4003}
+      ELECTROCO_SIGNING_SECRET: ${ELECTROCO_SIGNING_SECRET:-paylink-dev-electroco-v2-signing-secret}
+      TOPUPNET_WEBHOOK_SECRET: ${TOPUPNET_WEBHOOK_SECRET:-paylink-dev-topupnet-webhook-secret}
+      NOTIFICATION_RETRY_DELAYS_MINUTES: ${NOTIFICATION_RETRY_DELAYS_MINUTES:-1,5,15}
+      SETTLEMENT_FILES_DIR: ${SETTLEMENT_FILES_DIR:-/app/settlement-files}
+      SINGLE_PAYMENT_MIN_EGP: ${SINGLE_PAYMENT_MIN_EGP:-5.00}
+      SINGLE_PAYMENT_MAX_EGP: ${SINGLE_PAYMENT_MAX_EGP:-10000.00}
+      VELOCITY_MAX_REQUESTS: ${VELOCITY_MAX_REQUESTS:-5}
+      VELOCITY_WINDOW_SECONDS: ${VELOCITY_WINDOW_SECONDS:-60}
+      VELOCITY_BLOCK_MINUTES: ${VELOCITY_BLOCK_MINUTES:-10}
+      ALLOW_DEMO_SEED: ${ALLOW_DEMO_SEED:-true}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     depends_on:
       postgres:
         condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
       kafka:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
+      mock-billers:
+        condition: service_healthy
 
   postgres:
     image: postgres:16-alpine

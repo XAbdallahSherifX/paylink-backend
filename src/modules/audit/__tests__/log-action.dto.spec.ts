@@ -744,5 +744,25 @@ describe('Audit logAction Zod Input Schema & Types', () => {
         availableBalance: '647.50',
       });
     });
+
+    it('redacts embedded JWTs, inline secrets, Bearer headers, and Luhn-valid PANs inside audit reason while preserving normal text', () => {
+      const sampleJwt =
+        'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.c2lnbmF0dXJlMTIz';
+      const parsed = logActionInputSchema.parse({
+        actorRole: AUDIT_ACTOR_ROLES.Support,
+        actorId: VALID_ACTOR_UUID,
+        actionType: AUDIT_ACTION_TYPES.SupportLookup,
+        targetEntity: AUDIT_TARGET_ENTITIES.Payment,
+        targetId: VALID_TARGET_UUID,
+        reason: `Refund check for Bearer ${sampleJwt} with password=Secret123! api_key=sk_test_secret12345 card 4111111111111111`,
+      });
+
+      expect(parsed.reason).not.toContain(sampleJwt);
+      expect(parsed.reason).not.toContain('Secret123!');
+      expect(parsed.reason).not.toContain('sk_test_secret12345');
+      expect(parsed.reason).not.toContain('4111111111111111');
+      expect(parsed.reason).toContain(AUDIT_REDACTED_PLACEHOLDER);
+      expect(parsed.reason).toContain('Refund check for');
+    });
   });
 });

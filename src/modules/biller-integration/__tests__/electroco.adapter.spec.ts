@@ -358,9 +358,8 @@ describe('ElectroCoAdapter (Phase 2 API v2 — Isolated Change Request)', () => 
 
       const notFound = await adapter.requery('PAY-REQ-3');
       expect(notFound).toMatchObject({
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference: 'PAY-REQ-3',
-        billerTransactionId: null,
         canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
         rawBillerErrorCode: 'ELC_PAYMENT_NOT_FOUND',
       });
@@ -796,10 +795,16 @@ describe('ElectroCoAdapter (Phase 2 API v2 — Isolated Change Request)', () => 
       expect(injectedConfig.signing.enabled).toBe(true);
 
       const repo = moduleRef.get(BillerAdapterRepository);
-      vi.spyOn(repo, 'findByBillerId').mockResolvedValueOnce(adapterRow);
+      vi.spyOn(repo, 'findByBillerIdWithCode').mockResolvedValueOnce({
+        ...adapterRow,
+        billerCode: 'ElectroCo',
+        billerName: 'ElectroCo',
+        billerIsActive: true,
+      });
       vi.spyOn(repo, 'findByBillerCode').mockResolvedValueOnce({
         ...adapterRow,
         billerCode: 'ElectroCo',
+        billerName: 'ElectroCo',
         billerIsActive: true,
       });
 

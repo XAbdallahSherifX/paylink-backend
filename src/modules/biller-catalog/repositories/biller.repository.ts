@@ -31,6 +31,17 @@ export class BillerRepository {
     return rows.filter((biller) => biller.services.length > 0);
   }
 
+  async findAllWithServices(
+    tx?: DbExecutor,
+  ): Promise<BillerWithServices[]> {
+    const executor = tx ?? this.db;
+    return executor.query.billers.findMany({
+      with: {
+        services: true,
+      },
+    });
+  }
+
   async findById(billerId: string, tx?: DbExecutor): Promise<Biller | null> {
     const executor = tx ?? this.db;
     const rows = await executor

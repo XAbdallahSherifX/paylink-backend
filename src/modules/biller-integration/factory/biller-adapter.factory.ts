@@ -22,7 +22,15 @@ import type {
   BillerCodeAdapterCreatorMap,
   IBillerAdapter,
 } from '../interfaces/biller-adapter.interface.js';
-import { BillerAdapterRepository } from '../repositories/biller-adapter.repository.js';
+import {
+  BillerAdapterRepository,
+  type BillerAdapterRecordWithCode,
+} from '../repositories/biller-adapter.repository.js';
+
+export interface ResolveBillerAdapterOptions {
+  readonly allowInactive?: boolean;
+  readonly billerName?: string;
+}
 
 interface CachedAdapterEntry {
   readonly adapterId: string;
@@ -34,6 +42,12 @@ interface CachedAdapterEntry {
 
 function normalizeBillerCodeKey(billerCode: string): string {
   return billerCode.trim().toUpperCase();
+}
+
+function isRecordWithCode(
+  record: BillerAdapter | BillerAdapterRecordWithCode,
+): record is BillerAdapterRecordWithCode {
+  return 'billerIsActive' in record && 'billerCode' in record;
 }
 
 /**
@@ -118,31 +132,61 @@ export class BillerAdapterFactory {
 
   /**
    * Resolves the active `IBillerAdapter` by `billerId` via `BillerAdapterRepository`.
+   * Joins `biller_codes.code` + `billers.name` when `findByBillerIdWithCode` is
+   * available so code-specific creators are preferred cleanly.
    */
-  async resolve(billerId: string, tx?: DbExecutor): Promise<IBillerAdapter> {
+  async resolve(
+    billerId: string,
+    tx?: DbExecutor,
+    options?: ResolveBillerAdapterOptions,
+  ): Promise<IBillerAdapter> {
     const trimmedBillerId = billerId.trim();
     if (trimmedBillerId.length === 0) {
       throw new BillerConfigurationError('billerId must be a non-empty string');
     }
 
-    const record = await this.billerAdapterRepository.findByBillerId(
-      trimmedBillerId,
-      tx,
-    );
+    const record =
+      typeof this.billerAdapterRepository.findByBillerIdWithCode === 'function'
+        ? await this.billerAdapterRepository.findByBillerIdWithCode(
+            trimmedBillerId,
+            tx,
+          )
+        : await this.billerAdapterRepository.findByBillerId(
+            trimmedBillerId,
+            tx,
+          );
     if (!record) {
       throw new BillerAdapterNotFoundError(trimmedBillerId);
     }
 
-    return this.resolveByConfig(record);
+    const withCode = isRecordWithCode(record) ? record : null;
+
+    if (withCode && !withCode.billerIsActive && !options?.allowInactive) {
+      this.invalidate(record.billerId);
+      throw new BillerAdapterInactiveError(
+        record.billerId,
+        record.adapterId,
+        `Biller "${withCode.billerCode}" is currently inactive; cannot resolve adapter "${record.adapterId}"`,
+      );
+    }
+
+    const billerCode = withCode?.billerCode;
+    const billerName = withCode?.billerName ?? options?.billerName;
+
+    return this.resolveByConfig(record, billerCode, {
+      ...options,
+      ...(billerName ? { billerName } : {}),
+    });
   }
 
   /**
    * Resolves the active `IBillerAdapter` by case-insensitive biller code
-   * (`billers.name`) via `BillerAdapterRepository.findByBillerCode`.
+   * (`biller_codes.code` or `billers.name`) via `BillerAdapterRepository.findByBillerCode`.
    */
   async resolveByBillerCode(
     billerCode: string,
     tx?: DbExecutor,
+    options?: ResolveBillerAdapterOptions,
   ): Promise<IBillerAdapter> {
     const trimmedCode = billerCode.trim();
     if (trimmedCode.length === 0) {
@@ -159,7 +203,7 @@ export class BillerAdapterFactory {
       throw new BillerAdapterNotFoundError(trimmedCode);
     }
 
-    if (!record.billerIsActive) {
+    if (!record.billerIsActive && !options?.allowInactive) {
       this.invalidate(record.billerId);
       throw new BillerAdapterInactiveError(
         record.billerId,
@@ -168,7 +212,10 @@ export class BillerAdapterFactory {
       );
     }
 
-    return this.resolveByConfig(record, record.billerCode);
+    return this.resolveByConfig(record, record.billerCode, {
+      ...options,
+      ...(record.billerName ? { billerName: record.billerName } : {}),
+    });
   }
 
   /**
@@ -179,6 +226,7 @@ export class BillerAdapterFactory {
   resolveByConfig(
     record: BillerAdapter,
     billerCode?: string,
+    options?: ResolveBillerAdapterOptions,
   ): IBillerAdapter {
     const trimmedBillerId = record.billerId.trim();
     if (trimmedBillerId.length === 0) {
@@ -187,7 +235,7 @@ export class BillerAdapterFactory {
       );
     }
 
-    if (!record.isActive) {
+    if (!record.isActive && !options?.allowInactive) {
       this.invalidate(trimmedBillerId);
       throw new BillerAdapterInactiveError(trimmedBillerId, record.adapterId);
     }
@@ -200,7 +248,12 @@ export class BillerAdapterFactory {
     }
 
     const trimmedBillerCode = billerCode?.trim() || undefined;
-    const creator = this.findCreator(record.adapterType, trimmedBillerCode);
+    const trimmedBillerName = options?.billerName?.trim() || undefined;
+    const creator = this.findCreator(
+      record.adapterType,
+      trimmedBillerCode,
+      trimmedBillerName,
+    );
     if (!creator) {
       throw new UnsupportedBillerAdapterTypeError(
         trimmedBillerId,
@@ -260,11 +313,18 @@ export class BillerAdapterFactory {
   private findCreator(
     adapterType: BillerAdapterType,
     billerCode?: string,
+    billerName?: string,
   ): BillerAdapterCreator | undefined {
     if (billerCode) {
       const byCode = this.codeCreators.get(normalizeBillerCodeKey(billerCode));
       if (byCode) {
         return byCode;
+      }
+    }
+    if (billerName) {
+      const byName = this.codeCreators.get(normalizeBillerCodeKey(billerName));
+      if (byName) {
+        return byName;
       }
     }
     return this.typeCreators.get(adapterType);

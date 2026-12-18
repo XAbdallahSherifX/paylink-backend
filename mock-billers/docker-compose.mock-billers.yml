@@ -22,7 +22,7 @@ services:
       MOCK_TIMEOUT_DELAY_MS: "${MOCK_TIMEOUT_DELAY_MS:-12000}"
       TOPUPNET_CALLBACK_DELAY_MS: "${TOPUPNET_CALLBACK_DELAY_MS:-500}"
       TOPUPNET_WEBHOOK_SECRET: "${TOPUPNET_WEBHOOK_SECRET:-paylink-dev-topupnet-webhook-secret}"
-      TOPUPNET_CALLBACK_URL: "${TOPUPNET_CALLBACK_URL:-http://app:3000/webhooks/topupnet}"
+      TOPUPNET_CALLBACK_URL: "${TOPUPNET_CALLBACK_URL:-http://app:3000/callbacks/topupnet}"
     healthcheck:
       test:
         [

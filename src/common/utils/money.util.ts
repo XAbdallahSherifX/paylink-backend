@@ -13,35 +13,33 @@ function parseMoney(value: Decimal.Value): InstanceType<typeof MoneyDecimal> {
   return decimal;
 }
 
+function formatRoundedMoney(
+  decimal: InstanceType<typeof MoneyDecimal>,
+): string {
+  const rounded = decimal.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  return rounded.isZero() ? '0.00' : rounded.toFixed(2);
+}
+
 /**
  * Converts a numeric or string value to an exact 2-decimal EGP string using ROUND_HALF_UP.
  */
 export function toMoney(value: Decimal.Value): string {
-  return parseMoney(value).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+  return formatRoundedMoney(parseMoney(value));
 }
 
 export function addMoney(a: Decimal.Value, b: Decimal.Value): string {
-  return parseMoney(a)
-    .plus(parseMoney(b))
-    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-    .toFixed(2);
+  return formatRoundedMoney(parseMoney(a).plus(parseMoney(b)));
 }
 
 export function subtractMoney(a: Decimal.Value, b: Decimal.Value): string {
-  return parseMoney(a)
-    .minus(parseMoney(b))
-    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-    .toFixed(2);
+  return formatRoundedMoney(parseMoney(a).minus(parseMoney(b)));
 }
 
 export function multiplyMoney(
   amount: Decimal.Value,
   factor: Decimal.Value,
 ): string {
-  return parseMoney(amount)
-    .times(parseMoney(factor))
-    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
-    .toFixed(2);
+  return formatRoundedMoney(parseMoney(amount).times(parseMoney(factor)));
 }
 
 export function compareMoney(a: Decimal.Value, b: Decimal.Value): -1 | 0 | 1 {

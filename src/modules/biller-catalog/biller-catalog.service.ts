@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { InjectDrizzle } from '@nestjs/drizzle';
 import type { AuthenticatedUser } from '../../common/interfaces/authenticated-user.interface.js';
 import { compareMoney, toMoney } from '../../common/utils/money.util.js';
+import { isPgUniqueViolationError } from '../../common/utils/pg-error.util.js';
 import type { DbExecutor, DrizzleDb } from '../../database/db.types.js';
 import type { Biller, BillerService } from '../../database/schema/index.js';
 import { AuditService } from '../audit/audit.service.js';
@@ -31,6 +32,18 @@ export interface CatalogBillerView {
 export interface CatalogResponse {
   billers: CatalogBillerView[];
   message?: string;
+}
+
+export interface AdminCatalogServiceView extends CatalogServiceView {
+  isActive: boolean;
+}
+export interface AdminCatalogBillerView extends Omit<CatalogBillerView, 'services'> {
+  isActive: boolean;
+  createdAt: string;
+  services: AdminCatalogServiceView[];
+}
+export interface AdminCatalogResponse {
+  billers: AdminCatalogBillerView[];
 }
 
 /** Used for billers/services created before the side tables existed. */
@@ -76,32 +89,69 @@ export class BillerCatalogService {
     return billers.length > 0 ? { billers } : { billers, message: 'No billers are available at the moment' };
   }
 
-  createBiller(dto: CreateBillerDto, actor: AuthenticatedUser): Promise<BillerView> {
-    const { reason, code, ...data } = dto;
-    return this.db.transaction(async (tx) => {
-      if (await this.meta.findBillerIdByCode(code, tx)) throw new ConflictException('Biller code already exists');
-      if (await this.billers.findByName(data.name, tx)) throw new ConflictException('Biller name already exists');
-      const saved = await this.billers.save({ ...data, isActive: true }, tx);
-      await this.meta.saveCode(saved.billerId, code, tx);
-      const view = { ...saved, code };
-      await this.log(actor, 'BILLER_CREATED', 'biller', saved.billerId, reason, null, view, tx);
-      return view;
-    });
+  async listAllCatalog(): Promise<AdminCatalogResponse> {
+    const rows = await this.billers.findAllWithServices();
+    const codes = await this.meta.findCodes(rows.map((b) => b.billerId));
+    const limits = await this.meta.findLimits(rows.flatMap((b) => b.services.map((s) => s.serviceId)));
+    return {
+      billers: rows.map((b) => ({
+        billerId: b.billerId,
+        code: codes.get(b.billerId) ?? fallbackCode(b.name),
+        name: b.name,
+        category: b.category,
+        isActive: b.isActive,
+        createdAt: b.createdAt instanceof Date ? b.createdAt.toISOString() : String(b.createdAt),
+        services: b.services.map((s) => ({
+          serviceId: s.serviceId,
+          serviceName: s.serviceName,
+          requiredFieldsSchema: s.requiredFieldsSchema,
+          isActive: s.isActive,
+          ...(limits.get(s.serviceId) ?? DEFAULT_LIMITS),
+        })),
+      })),
+    };
   }
 
-  updateBiller(id: string, dto: UpdateBillerDto, actor: AuthenticatedUser): Promise<BillerView> {
+  async createBiller(dto: CreateBillerDto, actor: AuthenticatedUser): Promise<BillerView> {
+    const { reason, code, ...data } = dto;
+    try {
+      return await this.db.transaction(async (tx) => {
+        if (await this.meta.findBillerIdByCode(code, tx)) throw new ConflictException('Biller code already exists');
+        if (await this.billers.findByName(data.name, tx)) throw new ConflictException('Biller name already exists');
+        const saved = await this.billers.save({ ...data, isActive: true }, tx);
+        await this.meta.saveCode(saved.billerId, code, tx);
+        const view = { ...saved, code };
+        await this.log(actor, 'BILLER_CREATED', 'biller', saved.billerId, reason, null, view, tx);
+        return view;
+      });
+    } catch (error) {
+      if (isPgUniqueViolationError(error)) {
+        throw new ConflictException('Biller code or name already exists');
+      }
+      throw error;
+    }
+  }
+
+  async updateBiller(id: string, dto: UpdateBillerDto, actor: AuthenticatedUser): Promise<BillerView> {
     const { reason, ...changes } = dto;
-    return this.db.transaction(async (tx) => {
-      const existing = await this.getBiller(id, tx);
-      if (changes.name && changes.name !== existing.name && (await this.billers.findByName(changes.name, tx))) {
+    try {
+      return await this.db.transaction(async (tx) => {
+        const existing = await this.getBiller(id, tx);
+        if (changes.name && changes.name !== existing.name && (await this.billers.findByName(changes.name, tx))) {
+          throw new ConflictException('Biller name already exists');
+        }
+        const before = await this.billerView(existing, tx);
+        const saved = await this.billers.save({ ...existing, ...changes }, tx);
+        const after = { ...saved, code: before.code };
+        await this.log(actor, 'BILLER_UPDATED', 'biller', id, reason, before, after, tx);
+        return after;
+      });
+    } catch (error) {
+      if (isPgUniqueViolationError(error)) {
         throw new ConflictException('Biller name already exists');
       }
-      const before = await this.billerView(existing, tx);
-      const saved = await this.billers.save({ ...existing, ...changes }, tx);
-      const after = { ...saved, code: before.code };
-      await this.log(actor, 'BILLER_UPDATED', 'biller', id, reason, before, after, tx);
-      return after;
-    });
+      throw error;
+    }
   }
 
   setBillerActive(id: string, isActive: boolean, reason: string, actor: AuthenticatedUser): Promise<BillerView> {
@@ -118,48 +168,62 @@ export class BillerCatalogService {
     });
   }
 
-  addService(billerId: string, dto: CreateServiceDto, actor: AuthenticatedUser): Promise<ServiceView> {
+  async addService(billerId: string, dto: CreateServiceDto, actor: AuthenticatedUser): Promise<ServiceView> {
     const { reason, minAmount, maxAmount, supportsLiveInquiry, ...base } = dto;
-    return this.db.transaction(async (tx) => {
-      await this.getBiller(billerId, tx);
-      const dup = (await this.services.findByBillerId(billerId, tx)).some((s) => s.serviceName === base.serviceName);
-      if (dup) throw new ConflictException('Service already exists for this biller');
-      const limits: ServiceLimits = {
-        minAmount: toMoney(minAmount),
-        maxAmount: toMoney(maxAmount),
-        supportsLiveInquiry,
-      };
-      const saved = await this.services.save({ ...base, billerId, isActive: true }, tx);
-      await this.meta.saveLimits(saved.serviceId, limits, tx);
-      const view = { ...saved, ...limits };
-      await this.log(actor, 'BILLER_SERVICE_CREATED', 'biller_service', saved.serviceId, reason, null, view, tx);
-      return view;
-    });
+    try {
+      return await this.db.transaction(async (tx) => {
+        await this.getBiller(billerId, tx);
+        const dup = (await this.services.findByBillerId(billerId, tx)).some((s) => s.serviceName === base.serviceName);
+        if (dup) throw new ConflictException('Service already exists for this biller');
+        const limits: ServiceLimits = {
+          minAmount: toMoney(minAmount),
+          maxAmount: toMoney(maxAmount),
+          supportsLiveInquiry,
+        };
+        const saved = await this.services.save({ ...base, billerId, isActive: true }, tx);
+        await this.meta.saveLimits(saved.serviceId, limits, tx);
+        const view = { ...saved, ...limits };
+        await this.log(actor, 'BILLER_SERVICE_CREATED', 'biller_service', saved.serviceId, reason, null, view, tx);
+        return view;
+      });
+    } catch (error) {
+      if (isPgUniqueViolationError(error)) {
+        throw new ConflictException('Service already exists for this biller');
+      }
+      throw error;
+    }
   }
 
-  updateService(serviceId: string, dto: UpdateServiceDto, actor: AuthenticatedUser): Promise<ServiceView> {
+  async updateService(serviceId: string, dto: UpdateServiceDto, actor: AuthenticatedUser): Promise<ServiceView> {
     const { reason, minAmount, maxAmount, supportsLiveInquiry, ...base } = dto;
-    return this.db.transaction(async (tx) => {
-      const existing = await this.getService(serviceId, tx);
-      const before = await this.serviceView(existing, tx);
-      if (base.serviceName && base.serviceName !== existing.serviceName) {
-        const dup = (await this.services.findByBillerId(existing.billerId, tx)).some(
-          (s) => s.serviceName === base.serviceName,
-        );
-        if (dup) throw new ConflictException('Service already exists for this biller');
+    try {
+      return await this.db.transaction(async (tx) => {
+        const existing = await this.getService(serviceId, tx);
+        const before = await this.serviceView(existing, tx);
+        if (base.serviceName && base.serviceName !== existing.serviceName) {
+          const dup = (await this.services.findByBillerId(existing.billerId, tx)).some(
+            (s) => s.serviceName === base.serviceName,
+          );
+          if (dup) throw new ConflictException('Service already exists for this biller');
+        }
+        const limits: ServiceLimits = {
+          minAmount: toMoney(minAmount ?? before.minAmount),
+          maxAmount: toMoney(maxAmount ?? before.maxAmount),
+          supportsLiveInquiry: supportsLiveInquiry ?? before.supportsLiveInquiry,
+        };
+        assertAmountBounds(limits.minAmount, limits.maxAmount);
+        const saved = await this.services.save({ ...existing, ...base }, tx);
+        await this.meta.saveLimits(serviceId, limits, tx);
+        const after = { ...saved, ...limits };
+        await this.log(actor, 'BILLER_SERVICE_UPDATED', 'biller_service', serviceId, reason, before, after, tx);
+        return after;
+      });
+    } catch (error) {
+      if (isPgUniqueViolationError(error)) {
+        throw new ConflictException('Service already exists for this biller');
       }
-      const limits: ServiceLimits = {
-        minAmount: toMoney(minAmount ?? before.minAmount),
-        maxAmount: toMoney(maxAmount ?? before.maxAmount),
-        supportsLiveInquiry: supportsLiveInquiry ?? before.supportsLiveInquiry,
-      };
-      assertAmountBounds(limits.minAmount, limits.maxAmount);
-      const saved = await this.services.save({ ...existing, ...base }, tx);
-      await this.meta.saveLimits(serviceId, limits, tx);
-      const after = { ...saved, ...limits };
-      await this.log(actor, 'BILLER_SERVICE_UPDATED', 'biller_service', serviceId, reason, before, after, tx);
-      return after;
-    });
+      throw error;
+    }
   }
 
   setServiceActive(serviceId: string, isActive: boolean, reason: string, actor: AuthenticatedUser): Promise<ServiceView> {

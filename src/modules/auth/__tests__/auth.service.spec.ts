@@ -345,6 +345,7 @@ describe('AuthService.login', () => {
     });
 
     beforeEach(() => {
+      mockUserRepository.findById.mockReset();
       mockUserRepository.findByEmail.mockReset();
       mockUserRepository.findByPhoneNumber.mockReset();
     });
@@ -361,6 +362,7 @@ describe('AuthService.login', () => {
           passwordHash: await argon2.hash(password),
         });
         mockUserRepository.findByPhoneNumber.mockResolvedValueOnce(user);
+        mockUserRepository.findById.mockResolvedValueOnce(user);
 
         const loginResult = await authService.login({
           identifier: user.phoneNumber,

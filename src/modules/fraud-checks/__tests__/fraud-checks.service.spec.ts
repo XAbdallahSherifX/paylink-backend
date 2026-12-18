@@ -248,7 +248,7 @@ describe('FraudChecksService & Fraud Rule Chain (FR-18 & FR-19)', () => {
       { amount: '-10.00', expectedMatch: /non-negative/i },
       { amount: '10.555', expectedMatch: /two decimal places/i },
     ])(
-      'rejects out-of-bounds or malformed billAmount $amount before querying daily/velocity rules',
+      'rejects out-of-bounds or malformed billAmount $amount before querying daily spending limits',
       async ({ amount, expectedMatch }) => {
         const result = await service.validatePayment({
           user: makeUser({ verificationLevel: 'Verified' }),
@@ -264,7 +264,6 @@ describe('FraudChecksService & Fraud Rule Chain (FR-18 & FR-19)', () => {
           expect(result.reason).toMatch(expectedMatch);
         }
         expect(paymentRepository.sumDailyAmount).not.toHaveBeenCalled();
-        expect(paymentRepository.countRecentAttempts).not.toHaveBeenCalled();
       },
     );
 
@@ -346,7 +345,6 @@ describe('FraudChecksService & Fraud Rule Chain (FR-18 & FR-19)', () => {
         expect(over.ruleName).toBe('DailyLimitRule');
         expect(over.reason).toContain('5000.00 EGP');
       }
-      expect(paymentRepository.countRecentAttempts).not.toHaveBeenCalled();
 
       const exact = await service.validatePayment({
         user: basicUser,
@@ -587,6 +585,31 @@ describe('FraudChecksService & Fraud Rule Chain (FR-18 & FR-19)', () => {
         }),
         mockTx,
       );
+    });
+
+    it('triggers 10-minute velocity block on 6th rapid request even when billAmount violates SingleLimitRule', async () => {
+      const user = makeUser();
+      const expectedBlockedUntil = new Date('2026-12-17T12:10:50.000Z');
+      paymentRepository.countRecentAttempts.mockResolvedValue(5);
+      paymentRepository.findByIdempotencyKey.mockResolvedValue(null);
+      userRepository.findForUpdate.mockResolvedValue(user);
+
+      const result = await service.validatePayment({
+        user,
+        billAmount: '2.00',
+        idempotencyKey: 'idem-burst-under-min-6',
+        now: fixedNow,
+        tx: mockTx,
+      });
+
+      expect(result.passed).toBe(false);
+      if (!result.passed) {
+        expect(result.code).toBe('VELOCITY_LIMIT_EXCEEDED');
+        expect(result.ruleName).toBe('VelocityRule');
+        expect(result.blockedUntil).toEqual(expectedBlockedUntil);
+      }
+      expect(paymentRepository.sumDailyAmount).not.toHaveBeenCalled();
+      expect(auditService.logAction).toHaveBeenCalledTimes(1);
     });
   });
 

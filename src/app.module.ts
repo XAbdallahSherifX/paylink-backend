@@ -24,7 +24,7 @@ import { ReconciliationModule } from './modules/reconciliation/reconciliation.mo
 
 @Module({
   imports: [
-    ConfigModule.forRoot({ envFilePath: ['.env', '.env.example'], isGlobal: true }),
+    ConfigModule.forRoot({ envFilePath: ['.env'], isGlobal: true }),
     DatabaseModule,
     EventEmitterModule.forRoot(),
     ScheduleModule.forRoot(),

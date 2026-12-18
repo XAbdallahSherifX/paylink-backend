@@ -2,6 +2,7 @@ import { InjectDrizzle } from '@nestjs/drizzle';
 import {
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -20,6 +21,7 @@ import type {
   RefundRequest,
   RefundRequestStatus,
 } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletRepository } from '../../accounts-wallet/repositories/wallet.repository.js';
 import { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
 import { AuditService } from '../../audit/audit.service.js';
@@ -32,6 +34,10 @@ import type {
   CreateRefundRequestDto,
   ReviewRefundRequestDto,
 } from '../dto/refund-request.dto.js';
+import {
+  PAYMENT_EVENT_PUBLISHER,
+  type PaymentEventPublisher,
+} from '../ports/payment-event-publisher.port.js';
 import { PaymentRepository } from '../repositories/payment.repository.js';
 import { RefundRequestRepository } from '../repositories/refund-request.repository.js';
 import { PaymentStateMachine } from '../state-machine/payment-state-machine.js';
@@ -45,6 +51,31 @@ export interface RefundRequestResponseDto {
   readonly status: RefundRequestStatus;
   readonly createdAt: string;
   readonly resolvedAt: string | null;
+}
+
+const PG_UNIQUE_VIOLATION_CODE = '23505';
+
+function isUniqueViolationError(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  let current: unknown = error;
+  let depth = 0;
+
+  while (
+    current !== null &&
+    typeof current === 'object' &&
+    !visited.has(current) &&
+    depth < 6
+  ) {
+    visited.add(current);
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (candidate.code === PG_UNIQUE_VIOLATION_CODE) {
+      return true;
+    }
+    current = candidate.cause;
+    depth += 1;
+  }
+
+  return false;
 }
 
 function toRefundRequestResponse(
@@ -76,60 +107,95 @@ export class RefundRequestsService {
     private readonly auditService: AuditService,
     @Optional()
     private readonly eventEmitter?: EventEmitter2,
+    @Optional()
+    @Inject(PAYMENT_EVENT_PUBLISHER)
+    private readonly paymentEventPublisher?: PaymentEventPublisher,
+    @Optional()
+    private readonly userRepository?: UserRepository,
   ) {}
 
   /**
-   * Customer submits a post-completion refund request (FR-27 / US-27a).
-   * Validates ownership, `Completed` payment status, and prevents duplicate
-   * `Pending` or `Approved` requests (`409 Conflict`). Re-submitting after a
-   * prior `Rejected` request reopens that row back to `Pending` to satisfy
-   * the database `UNIQUE(payment_id)` constraint without altering the schema.
+   * Customer or Agent submits a post-completion refund request (FR-27 / US-27a,
+   * Product Owner Decision B). Validates funding-owner ownership inside a
+   * row-locked transaction, enforces `Completed` payment status, prevents
+   * duplicate `Pending`/`Approved` requests (`409 Conflict`), and translates
+   * concurrent PostgreSQL `23505` races cleanly to `409 Conflict`.
    */
   async createRefundRequest(
     actor: AuthenticatedUser,
     paymentId: string,
     dto: CreateRefundRequestDto,
   ): Promise<RefundRequestResponseDto> {
-    const payment = await this.paymentRepository.findById(paymentId);
-    if (!payment) {
-      throw new NotFoundException(`Payment "${paymentId}" was not found`);
+    try {
+      const saved = await this.db.transaction(async (tx) => {
+        const payment = await this.paymentRepository.findForUpdate(
+          paymentId,
+          tx,
+        );
+        if (!payment) {
+          throw new NotFoundException(`Payment "${paymentId}" was not found`);
+        }
+
+        if (actor.role === Role.Customer) {
+          if (payment.agentId !== null || payment.customerId !== actor.userId) {
+            throw new ForbiddenException(
+              'You can only request a refund for your own bill payment',
+            );
+          }
+        } else if (actor.role === Role.Agent) {
+          if (payment.agentId !== actor.userId) {
+            throw new ForbiddenException(
+              'Agents can only request a refund for their own Agent-funded bill payment',
+            );
+          }
+        } else {
+          throw new ForbiddenException(
+            'Only owning Customers and Agents can submit refund requests',
+          );
+        }
+
+        if (payment.status !== 'Completed') {
+          throw new ConflictException(
+            'Only Completed payments are eligible for a customer refund request',
+          );
+        }
+
+        const existing = await this.refundRequestRepository.findByPaymentId(
+          payment.paymentId,
+          tx,
+        );
+        if (
+          existing &&
+          (existing.status === 'Pending' || existing.status === 'Approved')
+        ) {
+          throw new ConflictException(
+            `A ${existing.status} refund request already exists for this payment`,
+          );
+        }
+
+        return this.refundRequestRepository.save(
+          {
+            ...(existing ? { refundRequestId: existing.refundRequestId } : {}),
+            paymentId: payment.paymentId,
+            requestedByUserId: actor.userId,
+            reviewedBySupportId: null,
+            reason: dto.reason,
+            status: 'Pending',
+            resolvedAt: null,
+          },
+          tx,
+        );
+      });
+
+      return toRefundRequestResponse(saved);
+    } catch (error) {
+      if (isUniqueViolationError(error)) {
+        throw new ConflictException(
+          'A refund request already exists for this payment',
+        );
+      }
+      throw error;
     }
-
-    if (payment.customerId !== actor.userId || payment.agentId !== null) {
-      throw new ForbiddenException(
-        'You can only request a refund for your own bill payment',
-      );
-    }
-
-    if (payment.status !== 'Completed') {
-      throw new ConflictException(
-        'Only Completed payments are eligible for a customer refund request',
-      );
-    }
-
-    const existing = await this.refundRequestRepository.findByPaymentId(
-      payment.paymentId,
-    );
-    if (
-      existing &&
-      (existing.status === 'Pending' || existing.status === 'Approved')
-    ) {
-      throw new ConflictException(
-        `A ${existing.status} refund request already exists for this payment`,
-      );
-    }
-
-    const saved = await this.refundRequestRepository.save({
-      ...(existing ? { refundRequestId: existing.refundRequestId } : {}),
-      paymentId: payment.paymentId,
-      requestedByUserId: actor.userId,
-      reviewedBySupportId: null,
-      reason: dto.reason,
-      status: 'Pending',
-      resolvedAt: null,
-    });
-
-    return toRefundRequestResponse(saved);
   }
 
   /**
@@ -192,6 +258,12 @@ export class RefundRequestsService {
         );
       }
 
+      if (actor.userId === currentRequest.requestedByUserId) {
+        throw new ForbiddenException(
+          'You cannot approve or reject your own refund request',
+        );
+      }
+
       if (dto.decision === 'Rejected') {
         const rejectedRequest = await this.refundRequestRepository.save(
           {
@@ -217,6 +289,7 @@ export class RefundRequestsService {
             reason: dto.reason,
             oldValue: {
               status: currentRequest.status,
+              requesterReason: currentRequest.reason,
               paymentStatus: lockedPayment.status,
             },
             newValue: {
@@ -224,6 +297,7 @@ export class RefundRequestsService {
               paymentId: lockedPayment.paymentId,
               paymentReference: lockedPayment.paymentReference,
               paymentStatus: lockedPayment.status,
+              supportReviewReason: dto.reason,
               reviewedBySupportId: actor.userId,
             },
           },
@@ -324,6 +398,7 @@ export class RefundRequestsService {
           reason: dto.reason,
           oldValue: {
             status: currentRequest.status,
+            requesterReason: currentRequest.reason,
             paymentStatus: lockedPayment.status,
           },
           newValue: {
@@ -331,22 +406,55 @@ export class RefundRequestsService {
             paymentId: updatedPayment.paymentId,
             paymentReference: updatedPayment.paymentReference,
             paymentStatus: updatedPayment.status,
+            requestedByUserId: currentRequest.requestedByUserId,
+            fundingWalletId: fundingWallet.walletId,
             refundedTotalAmount: totalAmount,
             reversedServiceFee: serviceFee,
             reversedAgentCommission: agentCommission,
+            supportReviewReason: dto.reason,
             reviewedBySupportId: actor.userId,
           },
         },
         tx,
       );
 
+      const refundNotificationReason =
+        updatedPayment.agentId !== null
+          ? `Support-approved post-completion refund processed to the funding wallet: ${dto.reason}`
+          : dto.reason;
+
+      let customerMobile: string | null | undefined;
+      let customerEmail: string | null | undefined;
+      if (
+        updatedPayment.agentId === null &&
+        this.userRepository &&
+        typeof this.userRepository.findById === 'function'
+      ) {
+        try {
+          const customer = await this.userRepository.findById(
+            updatedPayment.customerId,
+            tx,
+          );
+          if (customer) {
+            customerMobile = customer.phoneNumber;
+            customerEmail = customer.email;
+          }
+        } catch (error) {
+          this.logger.warn(
+            `Failed to load customer contact for FR-27 refund event on payment ${updatedPayment.paymentReference}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+
       const postCommitEvent: PaymentFailedEvent = {
         paymentId: updatedPayment.paymentId,
         paymentReference: updatedPayment.paymentReference,
         customerId: updatedPayment.customerId,
         totalAmount,
-        failureReason: dto.reason,
+        failureReason: refundNotificationReason,
         failedAt: resolvedAt,
+        ...(customerMobile !== undefined ? { customerMobile } : {}),
+        ...(customerEmail !== undefined ? { customerEmail } : {}),
       };
 
       return {
@@ -363,20 +471,33 @@ export class RefundRequestsService {
   }
 
   private emitPostCommitRefundEvent(payload: PaymentFailedEvent): void {
-    if (!this.eventEmitter) {
+    if (!this.paymentEventPublisher && !this.eventEmitter) {
       this.logger.warn(
-        `EventEmitter2 is not configured; skipped post-commit "${PAYMENT_EVENTS.FAILED}" event for refunded payment ${payload.paymentReference}`,
+        `No event publisher or EventEmitter2 configured; skipped post-commit "${PAYMENT_EVENTS.FAILED}" event for refunded payment ${payload.paymentReference}`,
       );
       return;
     }
 
-    try {
-      this.eventEmitter.emit(PAYMENT_EVENTS.FAILED, payload);
-    } catch (error) {
-      this.logger.error(
-        `Post-commit "${PAYMENT_EVENTS.FAILED}" emission failed for refunded payment ${payload.paymentReference}`,
-        error instanceof Error ? error.stack : String(error),
-      );
+    if (this.paymentEventPublisher) {
+      try {
+        this.paymentEventPublisher.publishFailed(payload);
+      } catch (error) {
+        this.logger.error(
+          `Post-commit PaymentEventPublisher failed for refunded payment ${payload.paymentReference}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+
+    if (this.eventEmitter) {
+      try {
+        this.eventEmitter.emit(PAYMENT_EVENTS.FAILED, payload);
+      } catch (error) {
+        this.logger.error(
+          `Post-commit "${PAYMENT_EVENTS.FAILED}" emission failed for refunded payment ${payload.paymentReference}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
     }
   }
 }

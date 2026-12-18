@@ -1,4 +1,8 @@
-import { Injectable, type OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Optional, type OnModuleDestroy } from '@nestjs/common';
+import {
+  BILLER_TIMEOUT_MS,
+  STRICT_BILLER_TIMEOUT_MS,
+} from '../constants/biller-integration.constants.js';
 import { BillerHttpClient } from './biller-http.client.js';
 import type { BillerHttpClientOptions } from './biller-http-client.types.js';
 
@@ -10,6 +14,12 @@ import type { BillerHttpClientOptions } from './biller-http-client.types.js';
 @Injectable()
 export class BillerHttpClientRegistry implements OnModuleDestroy {
   private readonly clients = new Map<string, BillerHttpClient>();
+
+  constructor(
+    @Optional()
+    @Inject(BILLER_TIMEOUT_MS)
+    private readonly defaultTimeoutMs: number = STRICT_BILLER_TIMEOUT_MS,
+  ) {}
 
   getOrCreateClient(
     billerId: string,
@@ -25,7 +35,10 @@ export class BillerHttpClientRegistry implements OnModuleDestroy {
       existing.destroy();
     }
 
-    const client = new BillerHttpClient(billerId, baseUrl, options);
+    const client = new BillerHttpClient(billerId, baseUrl, {
+      timeoutMs: this.defaultTimeoutMs,
+      ...options,
+    });
     this.clients.set(billerId, client);
     return client;
   }

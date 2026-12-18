@@ -28,6 +28,11 @@ export interface FinalizeConfirmedPaymentInput {
   readonly billerTransactionId: string | null;
   readonly exchangeType: BillerExchangeType;
   readonly confirmedAt: Date;
+  /**
+   * When true inside a caller-managed transaction, `PaymentsService` returns
+   * `publishPostCommitEvent` instead of publishing inside the uncommitted `tx`.
+   */
+  readonly deferEventPublish?: boolean;
 }
 
 export interface FinalizeFailedPaymentInput {
@@ -39,6 +44,11 @@ export interface FinalizeFailedPaymentInput {
   readonly rawBillerErrorCode: string | null;
   readonly exchangeType: BillerExchangeType;
   readonly failedAt: Date;
+  /**
+   * When true inside a caller-managed transaction, `PaymentsService` returns
+   * `publishPostCommitEvent` instead of publishing inside the uncommitted `tx`.
+   */
+  readonly deferEventPublish?: boolean;
 }
 
 export interface PaymentFinalizationOutcome {
@@ -48,6 +58,11 @@ export interface PaymentFinalizationOutcome {
    * (e.g. optimistic-lock version mismatch) and the payment was already terminal.
    */
   readonly alreadyFinalized?: boolean;
+  /**
+   * Callback returned when `deferEventPublish: true` so the transaction owner
+   * can emit `payment.completed` / `payment.failed` strictly after DB commit.
+   */
+  readonly publishPostCommitEvent?: () => void;
 }
 
 export interface IPaymentFinalizationPort {

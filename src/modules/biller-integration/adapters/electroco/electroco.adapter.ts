@@ -431,11 +431,13 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
         rawErrorCode ?? 'ELC_PAYMENT_NOT_FOUND',
       );
       return {
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference,
-        billerTransactionId,
-        canonicalErrorCode: mapped.canonicalCode,
-        customerSafeReason: mapped.customerSafeReason,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+          ],
         rawBillerErrorCode: mapped.rawBillerErrorCode,
       };
     }
@@ -447,6 +449,22 @@ export class ElectroCoAdapter extends BaseLiveBillerAdapter {
       const mapped = this.errorMapper.map(
         rawErrorCode ?? `HTTP_${response.statusCode}`,
       );
+      if (
+        mapped.canonicalCode ===
+          CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND ||
+        wireStatus === 'NOT_FOUND'
+      ) {
+        return {
+          status: BILLER_RESULT_STATUS.NotFound,
+          paymentReference,
+          canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+          customerSafeReason:
+            CANONICAL_ERROR_MESSAGES[
+              CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+            ],
+          rawBillerErrorCode: mapped.rawBillerErrorCode,
+        };
+      }
       return {
         status: BILLER_RESULT_STATUS.Refused,
         paymentReference,

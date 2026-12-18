@@ -8,7 +8,10 @@ import {
   type BillerRequeryResult,
 } from '../../dto/biller-result.dto.js';
 import { toCanonicalEgpAmount } from '../../dto/egp-money.schema.js';
-import { mapHttpStatusToCanonicalError } from '../../errors/biller-error-mapper.js';
+import {
+  mapHttpStatusToCanonicalError,
+  sanitizeRawBillerErrorCode,
+} from '../../errors/biller-error-mapper.js';
 import {
   CANONICAL_BILLER_ERROR_CODES,
   CANONICAL_ERROR_MESSAGES,
@@ -118,6 +121,21 @@ export class TopUpNetAdapter extends BaseLiveBillerAdapter {
       response.statusCode >= 200 && response.statusCode < 300,
     );
     const rawErrorCode = this.readOptionalString(payload, 'errorCode');
+
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawErrorCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
 
     if (response.statusCode >= 500 || response.statusCode === 429) {
       const mapped = mapHttpStatusToCanonicalError(
@@ -232,6 +250,22 @@ export class TopUpNetAdapter extends BaseLiveBillerAdapter {
     );
     const rawErrorCode = this.readOptionalString(payload, 'errorCode');
     const billerTransactionId = this.readTransactionId(payload);
+
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference: input.paymentReference,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawErrorCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
 
     if (response.statusCode >= 500 || response.statusCode === 429) {
       const mapped = mapHttpStatusToCanonicalError(
@@ -358,6 +392,22 @@ export class TopUpNetAdapter extends BaseLiveBillerAdapter {
     const rawErrorCode = this.readOptionalString(payload, 'errorCode');
     const billerTransactionId = this.readTransactionId(payload);
 
+    if (response.statusCode === 401 || response.statusCode === 403) {
+      return {
+        status: BILLER_RESULT_STATUS.TechnicalError,
+        paymentReference,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.TECHNICAL_ERROR
+          ],
+        rawBillerErrorCode:
+          sanitizeRawBillerErrorCode(rawErrorCode) ??
+          `HTTP_${response.statusCode}`,
+        httpStatus: response.statusCode,
+      };
+    }
+
     if (response.statusCode >= 500 || response.statusCode === 429) {
       const mapped = mapHttpStatusToCanonicalError(
         response.statusCode,
@@ -375,16 +425,18 @@ export class TopUpNetAdapter extends BaseLiveBillerAdapter {
 
     const wireStatus = this.readNormalizedStatus(payload, 'status');
 
-    if (response.statusCode === 404) {
+    if (response.statusCode === 404 || wireStatus === 'NOT_FOUND') {
       const mapped = this.errorMapper.map(
         rawErrorCode ?? 'TUN_TOPUP_NOT_FOUND',
       );
       return {
-        status: BILLER_RESULT_STATUS.Refused,
+        status: BILLER_RESULT_STATUS.NotFound,
         paymentReference,
-        billerTransactionId,
-        canonicalErrorCode: mapped.canonicalCode,
-        customerSafeReason: mapped.customerSafeReason,
+        canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+        customerSafeReason:
+          CANONICAL_ERROR_MESSAGES[
+            CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+          ],
         rawBillerErrorCode: mapped.rawBillerErrorCode,
       };
     }
@@ -396,6 +448,21 @@ export class TopUpNetAdapter extends BaseLiveBillerAdapter {
       const mapped = this.errorMapper.map(
         rawErrorCode ?? `HTTP_${response.statusCode}`,
       );
+      if (
+        mapped.canonicalCode ===
+        CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+      ) {
+        return {
+          status: BILLER_RESULT_STATUS.NotFound,
+          paymentReference,
+          canonicalErrorCode: CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND,
+          customerSafeReason:
+            CANONICAL_ERROR_MESSAGES[
+              CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+            ],
+          rawBillerErrorCode: mapped.rawBillerErrorCode,
+        };
+      }
       return {
         status: BILLER_RESULT_STATUS.Refused,
         paymentReference,

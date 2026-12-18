@@ -37,8 +37,10 @@ import type {
   Payment,
   ReconciliationItem,
   SettlementFile,
+  User,
   Wallet,
 } from '../../../database/schema/index.js';
+import { UserRepository } from '../../accounts-wallet/repositories/user.repository.js';
 import { WalletRepository } from '../../accounts-wallet/repositories/wallet.repository.js';
 import { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
 import { AuditLogRepository } from '../../audit/repositories/audit-log.repository.js';
@@ -170,6 +172,22 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
   const providerFiles = new Map<string, SettlementFilePayload | null>();
   const completedEvents: PaymentCompletedEvent[] = [];
   const failedEvents: PaymentFailedEvent[] = [];
+  const testUsers = new Map<string, User>();
+
+  function makeActiveUser(userId: string, role: Role): User {
+    return {
+      userId,
+      fullName: `${role} User`,
+      phoneNumber: '+201000000001',
+      email: `${role.toLowerCase()}@paylink.eg`,
+      passwordHash: 'hashed',
+      role,
+      verificationLevel: 'Verified',
+      isBlocked: false,
+      blockedUntil: null,
+      createdAt: BASE_TIME,
+    };
+  }
 
   function seedPayment(overrides: Partial<Payment>): Payment {
     const payment: Payment = {
@@ -399,6 +417,10 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
       .useValue(paymentRepoMock)
       .overrideProvider(WalletRepository)
       .useValue(walletRepoMock)
+      .overrideProvider(UserRepository)
+      .useValue({
+        findById: vi.fn(async (id: string) => testUsers.get(id) ?? null),
+      })
       .overrideProvider(WalletsService)
       .useValue(walletsServiceMock)
       .overrideProvider(SettlementFileRepository)
@@ -435,6 +457,11 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
       audience: accessToken.audience,
       ttl: '15m',
     });
+    testUsers.set(SUPPORT_ID, makeActiveUser(SUPPORT_ID, Role.Support));
+    testUsers.set(CUSTOMER_ID, makeActiveUser(CUSTOMER_ID, Role.Customer));
+    testUsers.set(AGENT_ID, makeActiveUser(AGENT_ID, Role.Agent));
+    testUsers.set(ADMIN_ID, makeActiveUser(ADMIN_ID, Role.Admin));
+
     supportToken = jwtSigner.sign({
       sub: SUPPORT_ID,
       role: Role.Support,
@@ -969,7 +996,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
       })
       .expect(403);
 
-    // Admin -> 200 OK on POST /reconciliation/upload (Support/Admin), 403 Forbidden on GET /reconciliation/reports/:date (Support-only)
+    // Admin -> 403 Forbidden on POST /reconciliation/upload and GET /reconciliation/reports/:date (Support-only, Decision C)
     await request(app.getHttpServer())
       .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${adminToken}`)
@@ -990,7 +1017,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
           },
         ]),
       })
-      .expect(200);
+      .expect(403);
 
     await request(app.getHttpServer())
       .get(`/reconciliation/reports/${SETTLEMENT_DATE}`)

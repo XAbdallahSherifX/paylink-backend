@@ -3,21 +3,13 @@ import { AuditModule } from '../audit/audit.module.js';
 import { BillerCatalogModule } from '../biller-catalog/biller-catalog.module.js';
 import { PaymentProcessingModule } from '../payment-processing/payment-processing.module.js';
 import { ReconciliationController } from './controllers/reconciliation.controller.js';
-import {
-  SETTLEMENT_FILE_PROVIDER,
-  type ISettlementFileProvider,
-} from './interfaces/settlement-file-provider.interface.js';
+import { SETTLEMENT_FILE_PROVIDER } from './interfaces/settlement-file-provider.interface.js';
 import { NightlyReconciliationJob } from './jobs/nightly-reconciliation.job.js';
 import { SettlementFileParser } from './parsers/settlement-file.parser.js';
+import { FileSystemSettlementFileProvider } from './providers/filesystem-settlement-file.provider.js';
 import { ReconciliationItemRepository } from './repositories/reconciliation-item.repository.js';
 import { SettlementFileRepository } from './repositories/settlement-file.repository.js';
 import { ReconciliationService } from './services/reconciliation.service.js';
-
-const defaultSettlementFileProvider: ISettlementFileProvider = {
-  async getSettlementFile() {
-    return null;
-  },
-};
 
 @Module({
   imports: [AuditModule, BillerCatalogModule, PaymentProcessingModule],
@@ -26,9 +18,10 @@ const defaultSettlementFileProvider: ISettlementFileProvider = {
     SettlementFileRepository,
     ReconciliationItemRepository,
     SettlementFileParser,
+    FileSystemSettlementFileProvider,
     {
       provide: SETTLEMENT_FILE_PROVIDER,
-      useValue: defaultSettlementFileProvider,
+      useExisting: FileSystemSettlementFileProvider,
     },
     ReconciliationService,
     NightlyReconciliationJob,

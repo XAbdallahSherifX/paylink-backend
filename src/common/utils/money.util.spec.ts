@@ -31,6 +31,14 @@ describe('money.util', () => {
     expect(isNegativeMoney('0.00')).toBe(false);
   });
 
+  it('normalizes negative zero to positive 0.00 across all operations', () => {
+    expect(toMoney('-0.001')).toBe('0.00');
+    expect(toMoney(-0)).toBe('0.00');
+    expect(multiplyMoney('-0.001', '1')).toBe('0.00');
+    expect(addMoney('-0.004', '0.001')).toBe('0.00');
+    expect(subtractMoney('0.00', '0.001')).toBe('0.00');
+  });
+
   it('throws on non-finite monetary values', () => {
     expect(() => toMoney(Number.NaN)).toThrow(RangeError);
     expect(() => toMoney(Number.POSITIVE_INFINITY)).toThrow(RangeError);

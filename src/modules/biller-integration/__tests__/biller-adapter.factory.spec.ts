@@ -389,30 +389,99 @@ describe('BillerAdapterFactory', () => {
     );
   });
 
-  it('BillerAdapterRepository.findByBillerCode queries joined biller_adapters + billers case-insensitively and short-circuits blank codes', async () => {
+  it('BillerAdapterRepository.findByBillerCode and findByBillerIdWithCode query joined biller_adapters + billers + biller_codes', async () => {
     const row = makeRecordWithCode({
       billerId: 'b-electro',
-      billerCode: 'ElectroCo',
+      billerCode: 'ELC',
+      billerName: 'ElectroCo',
     });
     const limitFn = vi.fn().mockResolvedValue([row]);
     const whereFn = vi.fn().mockReturnValue({ limit: limitFn });
-    const innerJoinFn = vi.fn().mockReturnValue({ where: whereFn });
+    const leftJoinFn = vi.fn().mockReturnValue({ where: whereFn });
+    const innerJoinFn = vi.fn().mockReturnValue({ leftJoin: leftJoinFn });
     const fromFn = vi.fn().mockReturnValue({ innerJoin: innerJoinFn });
     const selectFn = vi.fn().mockReturnValue({ from: fromFn });
     const mockDb = { select: selectFn } as unknown as DrizzleDb;
 
     const repo = new BillerAdapterRepository(mockDb);
 
-    // Blank biller code short-circuits without hitting DB
+    // Blank biller code / billerId short-circuits without hitting DB
     expect(await repo.findByBillerCode('   ')).toBeNull();
+    expect(await repo.findByBillerIdWithCode('   ')).toBeNull();
     expect(selectFn).not.toHaveBeenCalled();
 
     // Valid biller code queries joined tables
-    const found = await repo.findByBillerCode('  ELECTROCO  ');
-    expect(found).toEqual(row);
+    const foundByCode = await repo.findByBillerCode('  ELC  ');
+    expect(foundByCode).toEqual(row);
     expect(selectFn).toHaveBeenCalledTimes(1);
     expect(innerJoinFn).toHaveBeenCalledTimes(1);
+    expect(leftJoinFn).toHaveBeenCalledTimes(1);
     expect(limitFn).toHaveBeenCalledWith(1);
+
+    // Valid billerId queries joined tables via findByBillerIdWithCode
+    const foundById = await repo.findByBillerIdWithCode('b-electro');
+    expect(foundById).toEqual(row);
+    expect(selectFn).toHaveBeenCalledTimes(2);
+    expect(leftJoinFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('resolve(billerId) uses findByBillerIdWithCode to prefer billerCode creator and respects allowInactive', async () => {
+    const findByBillerIdWithCode = vi.fn();
+    const repoWithCode = {
+      findByBillerId,
+      findByBillerIdWithCode,
+      findByBillerCode,
+    } as unknown as BillerAdapterRepository;
+
+    const electroAdapter = makeFakeAdapter('biller-electro-uuid', 'REST_JSON');
+    const genericRestAdapter = makeFakeAdapter('biller-other-rest', 'REST_JSON');
+
+    const factory = new BillerAdapterFactory(
+      repoWithCode,
+      httpClientRegistry,
+      {
+        REST_JSON: () => genericRestAdapter,
+      },
+      {
+        ElectroCo: () => electroAdapter,
+      },
+    );
+
+    // Biller resolved by billerId has machine code ELC_V2 and billers.name ElectroCo
+    findByBillerIdWithCode.mockResolvedValueOnce({
+      ...makeRecord({
+        billerId: 'biller-electro-uuid',
+        adapterType: 'REST_JSON',
+        isActive: true,
+      }),
+      billerCode: 'ELC_V2',
+      billerName: 'ElectroCo',
+      billerIsActive: true,
+    });
+    const resolved = await factory.resolve('biller-electro-uuid');
+    expect(resolved).toBe(electroAdapter);
+
+    // Inactive parent biller rejects by default, but succeeds with allowInactive: true
+    const inactiveRecord = {
+      ...makeRecord({
+        billerId: 'biller-disabled',
+        adapterType: 'REST_JSON',
+        isActive: false,
+      }),
+      billerCode: 'OTHER',
+      billerName: 'OtherRestCo',
+      billerIsActive: false,
+    };
+    findByBillerIdWithCode.mockResolvedValueOnce(inactiveRecord);
+    await expect(factory.resolve('biller-disabled')).rejects.toThrow(
+      BillerAdapterInactiveError,
+    );
+
+    findByBillerIdWithCode.mockResolvedValueOnce(inactiveRecord);
+    const allowed = await factory.resolve('biller-disabled', undefined, {
+      allowInactive: true,
+    });
+    expect(allowed).toBe(genericRestAdapter);
   });
 
   it('assigns strictly isolated HTTP clients to distinct billers even with the same adapterType', async () => {

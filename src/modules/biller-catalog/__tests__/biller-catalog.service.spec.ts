@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { vi } from 'vitest';
-import { Role } from '../../common/enums/role.enum.js';
-import { BillerCatalogService } from './biller-catalog.service.js';
+import { Role } from '../../../common/enums/role.enum.js';
+import { BillerCatalogService } from '../biller-catalog.service.js';
 
 const ADMIN_ID = '00000000-0000-4000-8000-000000000001';
 const admin = { userId: ADMIN_ID, role: Role.Admin };
@@ -15,7 +15,7 @@ const limits = { minAmount: '5.00', maxAmount: '10000.00', supportsLiveInquiry: 
 
 function setup() {
   const db = { transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(TX)) };
-  const billers = { findActiveWithServices: vi.fn(), findById: vi.fn(), findByName: vi.fn(), save: vi.fn() };
+  const billers = { findActiveWithServices: vi.fn(), findAllWithServices: vi.fn(), findById: vi.fn(), findByName: vi.fn(), save: vi.fn() };
   const services = { findById: vi.fn(), findByBillerId: vi.fn(), save: vi.fn() };
   const meta = {
     findCodes: vi.fn().mockResolvedValue(new Map([['b-1', 'GASCO']])),
@@ -170,6 +170,56 @@ describe('BillerCatalogService', () => {
       services.save.mockResolvedValue({ ...svc });
       await service.setServiceActive('s-1', true, 'r', admin);
       expect(audit.logAction).toHaveBeenCalledWith(expect.objectContaining({ actionType: 'BILLER_SERVICE_ENABLED' }), TX);
+    });
+  });
+
+  describe('listAllCatalog and PG 23505 mapping', () => {
+    it('returns active and inactive billers/services with createdAt and isActive flags', async () => {
+      const { service, billers } = setup();
+      const createdAt = new Date('2026-12-01T00:00:00.000Z');
+      billers.findAllWithServices.mockResolvedValue([
+        {
+          ...biller,
+          isActive: false,
+          createdAt,
+          services: [{ ...svc, isActive: false }],
+        },
+      ]);
+
+      await expect(service.listAllCatalog()).resolves.toEqual({
+        billers: [
+          {
+            billerId: 'b-1',
+            code: 'GASCO',
+            name: 'GasCo',
+            category: 'Electricity',
+            isActive: false,
+            createdAt: createdAt.toISOString(),
+            services: [
+              {
+                serviceId: 's-1',
+                serviceName: 'Gas Bill',
+                requiredFieldsSchema: { accountNumber: 'string' },
+                isActive: false,
+                ...limits,
+              },
+            ],
+          },
+        ],
+      });
+    });
+
+    it('maps PostgreSQL 23505 unique constraint errors to ConflictException (409)', async () => {
+      const { service, billers } = setup();
+      billers.findByName.mockResolvedValue(null);
+      billers.save.mockRejectedValueOnce({ cause: { code: '23505' } });
+
+      await expect(
+        service.createBiller(
+          { code: 'GASCO', name: 'GasCo', category: 'Electricity', reason: 'Concurrent create' },
+          admin,
+        ),
+      ).rejects.toBeInstanceOf(ConflictException);
     });
   });
 });

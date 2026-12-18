@@ -117,6 +117,10 @@ export type RequeryPaymentExecutionResult =
       readonly paymentReference: string;
       readonly paymentStatus: 'Unknown';
       readonly retryCount: number;
+    }
+  | {
+      readonly status: 'AlreadyInFlight';
+      readonly paymentId: string;
     };
 
 function computeRequeryPayloadHash(
@@ -135,8 +139,9 @@ function computeRequeryPayloadHash(
 
 function isLiveNoRecordYet(result: BillerRequeryResult): boolean {
   return (
-    result.status === BILLER_RESULT_STATUS.Refused &&
-    result.canonicalErrorCode === CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND
+    result.status === BILLER_RESULT_STATUS.NotFound ||
+    (result.status === BILLER_RESULT_STATUS.Refused &&
+      result.canonicalErrorCode === CANONICAL_BILLER_ERROR_CODES.PAYMENT_NOT_FOUND)
   );
 }
 
@@ -158,6 +163,15 @@ function deriveInconclusiveDetails(result: BillerRequeryResult): {
   if (result.status === BILLER_RESULT_STATUS.Timeout) {
     return {
       inconclusiveReason: 'BillerTimeout',
+      attemptOutcome: 'Timeout',
+      billerTransactionId: null,
+      rawBillerErrorCode: result.rawBillerErrorCode,
+    };
+  }
+
+  if (result.status === BILLER_RESULT_STATUS.NotFound) {
+    return {
+      inconclusiveReason: 'NoRecordYet',
       attemptOutcome: 'Timeout',
       billerTransactionId: null,
       rawBillerErrorCode: result.rawBillerErrorCode,
@@ -233,6 +247,8 @@ export class RequeryPaymentCommand
   private readonly logger = new Logger(RequeryPaymentCommand.name);
   private readonly schedule: RequeryScheduleConfig;
   private readonly clock: RequeryClock;
+  private sweepRunning = false;
+  private readonly inFlightPaymentIds = new Set<string>();
 
   constructor(
     @InjectDrizzle() private readonly db: DrizzleDb,
@@ -265,23 +281,35 @@ export class RequeryPaymentCommand
     name: 'paylink-unknown-payment-requery',
   })
   async runScheduledSweep(): Promise<RequeryPaymentExecutionResult[]> {
-    const now = this.nowUtc();
-    const duePayments = await this.paymentRepository.findDueRetries(now);
-    const results: RequeryPaymentExecutionResult[] = [];
-
-    for (const payment of duePayments) {
-      try {
-        const result = await this.execute(payment.paymentId);
-        results.push(result);
-      } catch (error) {
-        this.logger.error(
-          `Scheduled ReQuery failed for payment ${payment.paymentReference} (${payment.paymentId})`,
-          error instanceof Error ? error.stack : String(error),
-        );
-      }
+    if (this.sweepRunning) {
+      this.logger.warn(
+        'Skipping scheduled ReQuery sweep because previous sweep is still running',
+      );
+      return [];
     }
 
-    return results;
+    this.sweepRunning = true;
+    try {
+      const now = this.nowUtc();
+      const duePayments = await this.paymentRepository.findDueRetries(now);
+      const results: RequeryPaymentExecutionResult[] = [];
+
+      for (const payment of duePayments) {
+        try {
+          const result = await this.execute(payment.paymentId);
+          results.push(result);
+        } catch (error) {
+          this.logger.error(
+            `Scheduled ReQuery failed for payment ${payment.paymentReference} (${payment.paymentId})`,
+            error instanceof Error ? error.stack : String(error),
+          );
+        }
+      }
+
+      return results;
+    } finally {
+      this.sweepRunning = false;
+    }
   }
 
   /**
@@ -291,80 +319,109 @@ export class RequeryPaymentCommand
     paymentId: string,
     options: RequeryPaymentExecuteOptions = {},
   ): Promise<RequeryPaymentExecutionResult> {
-    const now = this.nowUtc();
-
-    // Phase 1: Fast pre-flight read (no DB lock held across outbound HTTP call)
-    const initialPayment = await this.paymentRepository.findById(paymentId);
-    if (!initialPayment) {
-      throw new NotFoundException(`Payment "${paymentId}" was not found`);
-    }
-
-    if (initialPayment.status !== 'Unknown') {
-      return {
-        status: 'SkippedNotUnknown',
-        paymentId: initialPayment.paymentId,
-        paymentReference: initialPayment.paymentReference,
-        paymentStatus: initialPayment.status,
-      };
-    }
-
-    if (initialPayment.retryCount >= this.schedule.maxAttempts) {
-      return {
-        status: 'RetriesExhausted',
-        paymentId: initialPayment.paymentId,
-        paymentReference: initialPayment.paymentReference,
-        paymentStatus: 'Unknown',
-        retryCount: initialPayment.retryCount,
-      };
-    }
-
-    if (
-      !options.force &&
-      initialPayment.nextRetryAt !== null &&
-      now.getTime() < initialPayment.nextRetryAt.getTime()
-    ) {
-      return {
-        status: 'NotDueYet',
-        paymentId: initialPayment.paymentId,
-        paymentReference: initialPayment.paymentReference,
-        paymentStatus: 'Unknown',
-        nextRetryAt: initialPayment.nextRetryAt,
-      };
-    }
-
-    const service = await this.billerServiceRepository.findById(
-      initialPayment.serviceId,
-    );
-    if (!service) {
-      throw new NotFoundException(
-        `Biller service "${initialPayment.serviceId}" for payment "${paymentId}" was not found`,
+    if (this.inFlightPaymentIds.has(paymentId)) {
+      this.logger.warn(
+        `Skipping overlapping ReQuery execution for in-flight payment "${paymentId}"`,
       );
+      return {
+        status: 'AlreadyInFlight',
+        paymentId,
+      };
     }
 
-    const adapter = await this.billerAdapterFactory.resolve(service.billerId);
+    this.inFlightPaymentIds.add(paymentId);
+    try {
+      const now = this.nowUtc();
 
-    // Phase 2: Outbound biller re-query (strict 10s per-biller timeout, zero DB lock held)
-    const requeryResult = await adapter.requery(
-      initialPayment.paymentReference,
-    );
+      // Phase 1: Fast pre-flight read (no DB lock held across outbound HTTP call)
+      const initialPayment = await this.paymentRepository.findById(paymentId);
+      if (!initialPayment) {
+        throw new NotFoundException(`Payment "${paymentId}" was not found`);
+      }
 
-    // Phase 3: Short atomic transaction with pessimistic row lock + fresh state check
-    return this.executeInTransaction((tx) =>
-      this.applyRequeryOutcome(
-        initialPayment.paymentId,
-        requeryResult,
-        options.timeoutAt,
-        tx,
-      ),
-    );
+      if (initialPayment.status !== 'Unknown') {
+        return {
+          status: 'SkippedNotUnknown',
+          paymentId: initialPayment.paymentId,
+          paymentReference: initialPayment.paymentReference,
+          paymentStatus: initialPayment.status,
+        };
+      }
+
+      if (initialPayment.retryCount >= this.schedule.maxAttempts) {
+        return {
+          status: 'RetriesExhausted',
+          paymentId: initialPayment.paymentId,
+          paymentReference: initialPayment.paymentReference,
+          paymentStatus: 'Unknown',
+          retryCount: initialPayment.retryCount,
+        };
+      }
+
+      if (
+        !options.force &&
+        initialPayment.nextRetryAt !== null &&
+        now.getTime() < initialPayment.nextRetryAt.getTime()
+      ) {
+        return {
+          status: 'NotDueYet',
+          paymentId: initialPayment.paymentId,
+          paymentReference: initialPayment.paymentReference,
+          paymentStatus: 'Unknown',
+          nextRetryAt: initialPayment.nextRetryAt,
+        };
+      }
+
+      const service = await this.billerServiceRepository.findById(
+        initialPayment.serviceId,
+      );
+      if (!service) {
+        throw new NotFoundException(
+          `Biller service "${initialPayment.serviceId}" for payment "${paymentId}" was not found`,
+        );
+      }
+
+      const adapter = await this.billerAdapterFactory.resolve(
+        service.billerId,
+        undefined,
+        { allowInactive: true },
+      );
+
+      // Phase 2: Outbound biller re-query (strict 10s per-biller timeout, zero DB lock held)
+      const requeryResult = await adapter.requery(
+        initialPayment.paymentReference,
+      );
+
+      // Phase 3: Short atomic transaction with pessimistic row lock + fresh state check
+      const { result, publishPostCommitEvent } =
+        await this.executeInTransaction((tx) =>
+          this.applyRequeryOutcome(
+            initialPayment.paymentId,
+            requeryResult,
+            options.timeoutAt,
+            initialPayment.retryCount,
+            options.force === true,
+            tx,
+          ),
+        );
+      publishPostCommitEvent?.();
+      return result;
+    } finally {
+      this.inFlightPaymentIds.delete(paymentId);
+    }
   }
 
   private async applyRequeryOutcome(
     paymentId: string,
     requeryResult: BillerRequeryResult,
     explicitTimeoutAt: Date | undefined,
+    expectedRetryCount: number,
+    force: boolean,
     tx?: DbExecutor,
-  ): Promise<RequeryPaymentExecutionResult> {
+  ): Promise<{
+    readonly result: RequeryPaymentExecutionResult;
+    readonly publishPostCommitEvent?: () => void;
+  }> {
     const locked =
       tx && typeof this.paymentRepository.findForUpdate === 'function'
         ? await this.paymentRepository.findForUpdate(
@@ -379,21 +436,31 @@ export class RequeryPaymentCommand
 
     // Re-check under lock in case an async callback finalized the payment while HTTP requery was in flight
     if (locked.status !== 'Unknown') {
+      this.logger.log(
+        `Skipping stale ReQuery outcome (${requeryResult.status}) for ${locked.paymentReference}: status is already "${locked.status}"`,
+      );
       return {
-        status: 'SkippedNotUnknown',
-        paymentId: locked.paymentId,
-        paymentReference: locked.paymentReference,
-        paymentStatus: locked.status,
+        result: {
+          status: 'SkippedNotUnknown',
+          paymentId: locked.paymentId,
+          paymentReference: locked.paymentReference,
+          paymentStatus: locked.status,
+        },
       };
     }
 
     if (locked.retryCount >= this.schedule.maxAttempts) {
+      this.logger.warn(
+        `Skipping ReQuery outcome (${requeryResult.status}) for ${locked.paymentReference}: retryCount (${locked.retryCount}) already reached maxAttempts (${this.schedule.maxAttempts})`,
+      );
       return {
-        status: 'RetriesExhausted',
-        paymentId: locked.paymentId,
-        paymentReference: locked.paymentReference,
-        paymentStatus: 'Unknown',
-        retryCount: locked.retryCount,
+        result: {
+          status: 'RetriesExhausted',
+          paymentId: locked.paymentId,
+          paymentReference: locked.paymentReference,
+          paymentStatus: 'Unknown',
+          retryCount: locked.retryCount,
+        },
       };
     }
 
@@ -424,6 +491,33 @@ export class RequeryPaymentCommand
         );
       }
 
+      const finalization =
+        await this.paymentFinalizationPort.finalizeConfirmedPayment(
+          {
+            payment: locked,
+            paymentReference: locked.paymentReference,
+            billerTransactionId: requeryResult.billerTransactionId,
+            exchangeType: REQUERY_EXCHANGE_TYPE,
+            confirmedAt: requeryResult.confirmedAt,
+            deferEventPublish: true,
+          },
+          tx,
+        );
+
+      if (finalization.alreadyFinalized) {
+        this.logger.log(
+          `Skipping stale ReQuery confirmation for ${locked.paymentReference}: already finalized as ${finalization.paymentStatus}`,
+        );
+        return {
+          result: {
+            status: 'SkippedNotUnknown',
+            paymentId: locked.paymentId,
+            paymentReference: locked.paymentReference,
+            paymentStatus: finalization.paymentStatus,
+          },
+        };
+      }
+
       await this.paymentAttemptRepository.save(
         {
           paymentId: locked.paymentId,
@@ -437,35 +531,26 @@ export class RequeryPaymentCommand
         tx,
       );
 
-      const finalization =
-        await this.paymentFinalizationPort.finalizeConfirmedPayment(
-          {
-            payment: locked,
-            paymentReference: locked.paymentReference,
-            billerTransactionId: requeryResult.billerTransactionId,
-            exchangeType: REQUERY_EXCHANGE_TYPE,
-            confirmedAt: requeryResult.confirmedAt,
-          },
-          tx,
-        );
-
       this.logger.log(
         `ReQuery attempt #${requeryAttemptNumber} confirmed payment ${locked.paymentReference} -> ${finalization.paymentStatus}`,
       );
 
       return {
-        status: 'Confirmed',
-        paymentId: locked.paymentId,
-        paymentReference: locked.paymentReference,
-        paymentStatus: finalization.paymentStatus,
-        requeryAttemptNumber,
-        attemptNumber: dbAttemptNumber,
-        billerTransactionId: requeryResult.billerTransactionId,
-        nextRetryAt: null,
+        result: {
+          status: 'Confirmed',
+          paymentId: locked.paymentId,
+          paymentReference: locked.paymentReference,
+          paymentStatus: finalization.paymentStatus,
+          requeryAttemptNumber,
+          attemptNumber: dbAttemptNumber,
+          billerTransactionId: requeryResult.billerTransactionId,
+          nextRetryAt: null,
+        },
+        publishPostCommitEvent: finalization.publishPostCommitEvent,
       };
     }
 
-    // Case 2: Explicit biller refusal (excluding inconclusive live "no record yet" / PAYMENT_NOT_FOUND)
+    // Case 2: Explicit biller refusal (excluding inconclusive live "no record yet" / PAYMENT_NOT_FOUND / NotFound)
     if (
       requeryResult.status === BILLER_RESULT_STATUS.Refused &&
       !isLiveNoRecordYet(requeryResult)
@@ -474,6 +559,36 @@ export class RequeryPaymentCommand
         throw new InternalServerErrorException(
           'Payment finalization port (PaymentsService) is not configured',
         );
+      }
+
+      const finalization =
+        await this.paymentFinalizationPort.finalizeFailedPayment(
+          {
+            payment: locked,
+            paymentReference: locked.paymentReference,
+            billerTransactionId: requeryResult.billerTransactionId,
+            canonicalErrorCode: requeryResult.canonicalErrorCode,
+            customerSafeReason: requeryResult.customerSafeReason,
+            rawBillerErrorCode: requeryResult.rawBillerErrorCode,
+            exchangeType: REQUERY_EXCHANGE_TYPE,
+            failedAt: attemptedAt,
+            deferEventPublish: true,
+          },
+          tx,
+        );
+
+      if (finalization.alreadyFinalized) {
+        this.logger.log(
+          `Skipping stale ReQuery refusal for ${locked.paymentReference}: already finalized as ${finalization.paymentStatus}`,
+        );
+        return {
+          result: {
+            status: 'SkippedNotUnknown',
+            paymentId: locked.paymentId,
+            paymentReference: locked.paymentReference,
+            paymentStatus: finalization.paymentStatus,
+          },
+        };
       }
 
       await this.paymentAttemptRepository.save(
@@ -489,38 +604,47 @@ export class RequeryPaymentCommand
         tx,
       );
 
-      const finalization =
-        await this.paymentFinalizationPort.finalizeFailedPayment(
-          {
-            payment: locked,
-            paymentReference: locked.paymentReference,
-            billerTransactionId: requeryResult.billerTransactionId,
-            canonicalErrorCode: requeryResult.canonicalErrorCode,
-            customerSafeReason: requeryResult.customerSafeReason,
-            rawBillerErrorCode: requeryResult.rawBillerErrorCode,
-            exchangeType: REQUERY_EXCHANGE_TYPE,
-            failedAt: attemptedAt,
-          },
-          tx,
-        );
-
       this.logger.log(
         `ReQuery attempt #${requeryAttemptNumber} received explicit refusal for ${locked.paymentReference} -> ${finalization.paymentStatus} (rawErrorCode=${requeryResult.rawBillerErrorCode ?? 'NONE'})`,
       );
 
       return {
-        status: 'Refused',
-        paymentId: locked.paymentId,
-        paymentReference: locked.paymentReference,
-        paymentStatus: finalization.paymentStatus,
-        requeryAttemptNumber,
-        attemptNumber: dbAttemptNumber,
-        rawBillerErrorCode: requeryResult.rawBillerErrorCode,
-        nextRetryAt: null,
+        result: {
+          status: 'Refused',
+          paymentId: locked.paymentId,
+          paymentReference: locked.paymentReference,
+          paymentStatus: finalization.paymentStatus,
+          requeryAttemptNumber,
+          attemptNumber: dbAttemptNumber,
+          rawBillerErrorCode: requeryResult.rawBillerErrorCode,
+          nextRetryAt: null,
+        },
+        publishPostCommitEvent: finalization.publishPostCommitEvent,
       };
     }
 
-    // Case 3: Inconclusive (Pending, live NoRecordYet, 5xx/network TechnicalError, or Timeout)
+    // Case 3: Inconclusive (Pending, live NoRecordYet/NotFound, 5xx/network TechnicalError, or Timeout)
+    // Verify retry slot wasn't already advanced by another worker while HTTP requery was in flight.
+    if (
+      !force &&
+      (locked.retryCount !== expectedRetryCount ||
+        (locked.nextRetryAt !== null &&
+          attemptedAt.getTime() < locked.nextRetryAt.getTime()))
+    ) {
+      this.logger.warn(
+        `Skipping stale inconclusive ReQuery for ${locked.paymentReference}: retry slot already advanced (expectedRetryCount=${expectedRetryCount}, currentRetryCount=${locked.retryCount}, nextRetryAt=${locked.nextRetryAt?.toISOString() ?? 'null'})`,
+      );
+      return {
+        result: {
+          status: 'NotDueYet',
+          paymentId: locked.paymentId,
+          paymentReference: locked.paymentReference,
+          paymentStatus: 'Unknown',
+          nextRetryAt: locked.nextRetryAt ?? attemptedAt,
+        },
+      };
+    }
+
     // Keep payment in Unknown with funds held (ZERO automatic refund!) and advance 1/5/15m schedule.
     const inconclusive = deriveInconclusiveDetails(requeryResult);
     await this.paymentAttemptRepository.save(
@@ -560,13 +684,18 @@ export class RequeryPaymentCommand
     );
 
     if (!updated) {
+      this.logger.warn(
+        `ReQuery version conflict while updating schedule for ${locked.paymentReference} (expectedVersion=${locked.version})`,
+      );
       const latest = await this.paymentRepository.findById(locked.paymentId, tx);
       if (latest && latest.status !== 'Unknown') {
         return {
-          status: 'SkippedNotUnknown',
-          paymentId: latest.paymentId,
-          paymentReference: latest.paymentReference,
-          paymentStatus: latest.status,
+          result: {
+            status: 'SkippedNotUnknown',
+            paymentId: latest.paymentId,
+            paymentReference: latest.paymentReference,
+            paymentStatus: latest.status,
+          },
         };
       }
     }
@@ -603,16 +732,18 @@ export class RequeryPaymentCommand
     }
 
     return {
-      status: 'Inconclusive',
-      inconclusiveReason: inconclusive.inconclusiveReason,
-      paymentId: locked.paymentId,
-      paymentReference: locked.paymentReference,
-      paymentStatus: 'Unknown',
-      requeryAttemptNumber,
-      attemptNumber: dbAttemptNumber,
-      rawBillerErrorCode: inconclusive.rawBillerErrorCode,
-      nextRetryAt,
-      retriesExhausted,
+      result: {
+        status: 'Inconclusive',
+        inconclusiveReason: inconclusive.inconclusiveReason,
+        paymentId: locked.paymentId,
+        paymentReference: locked.paymentReference,
+        paymentStatus: 'Unknown',
+        requeryAttemptNumber,
+        attemptNumber: dbAttemptNumber,
+        rawBillerErrorCode: inconclusive.rawBillerErrorCode,
+        nextRetryAt,
+        retriesExhausted,
+      },
     };
   }
 

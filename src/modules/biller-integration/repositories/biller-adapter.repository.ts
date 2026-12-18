@@ -1,9 +1,10 @@
 import { InjectDrizzle } from '@nestjs/drizzle';
 import { Injectable } from '@nestjs/common';
-import { eq, sql } from 'drizzle-orm';
+import { eq, or, sql } from 'drizzle-orm';
 import type { DbExecutor, DrizzleDb } from '../../../database/db.types.js';
 import {
   billerAdapters,
+  billerCodes,
   billers,
   type BillerAdapter,
   type NewBillerAdapter,
@@ -11,6 +12,7 @@ import {
 
 export interface BillerAdapterRecordWithCode extends BillerAdapter {
   readonly billerCode: string;
+  readonly billerName?: string;
   readonly billerIsActive: boolean;
 }
 
@@ -32,8 +34,44 @@ export class BillerAdapterRepository {
   }
 
   /**
+   * Resolves a biller's adapter configuration by `billerId`, joining `billers`
+   * and `biller_codes` so code-specific adapter creators (e.g. ElectroCo v2)
+   * can be selected even when multiple billers share the same `adapterType`.
+   */
+  async findByBillerIdWithCode(
+    billerId: string,
+    tx?: DbExecutor,
+  ): Promise<BillerAdapterRecordWithCode | null> {
+    const trimmed = billerId.trim();
+    if (trimmed.length === 0) {
+      return null;
+    }
+
+    const executor = tx ?? this.db;
+    const rows = await executor
+      .select({
+        adapterId: billerAdapters.adapterId,
+        billerId: billerAdapters.billerId,
+        adapterType: billerAdapters.adapterType,
+        endpointUrl: billerAdapters.endpointUrl,
+        isActive: billerAdapters.isActive,
+        updatedAt: billerAdapters.updatedAt,
+        billerCode: sql<string>`coalesce(${billerCodes.code}, ${billers.name})`,
+        billerName: billers.name,
+        billerIsActive: billers.isActive,
+      })
+      .from(billerAdapters)
+      .innerJoin(billers, eq(billerAdapters.billerId, billers.billerId))
+      .leftJoin(billerCodes, eq(billerAdapters.billerId, billerCodes.billerId))
+      .where(eq(billerAdapters.billerId, trimmed))
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  /**
    * Resolves a biller's adapter configuration by case-insensitive biller code
-   * (`billers.name`), returning the biller's active flag alongside the adapter row.
+   * (`biller_codes.code` or fallback `billers.name`), returning the biller's
+   * active flag alongside the adapter row.
    */
   async findByBillerCode(
     billerCode: string,
@@ -53,12 +91,19 @@ export class BillerAdapterRepository {
         endpointUrl: billerAdapters.endpointUrl,
         isActive: billerAdapters.isActive,
         updatedAt: billerAdapters.updatedAt,
-        billerCode: billers.name,
+        billerCode: sql<string>`coalesce(${billerCodes.code}, ${billers.name})`,
+        billerName: billers.name,
         billerIsActive: billers.isActive,
       })
       .from(billerAdapters)
       .innerJoin(billers, eq(billerAdapters.billerId, billers.billerId))
-      .where(eq(sql`lower(${billers.name})`, normalized))
+      .leftJoin(billerCodes, eq(billerAdapters.billerId, billerCodes.billerId))
+      .where(
+        or(
+          eq(sql`lower(${billerCodes.code})`, normalized),
+          eq(sql`lower(${billers.name})`, normalized),
+        ),
+      )
       .limit(1);
     return rows[0] ?? null;
   }
