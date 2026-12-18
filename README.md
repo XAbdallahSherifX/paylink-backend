@@ -18,21 +18,19 @@ PayLink is an Egyptian digital wallet and bill-payment platform operating in EGP
 | `audit` | Immutable append-only `audit_logs` with automated redaction of secrets/PAN/CVV tokens |
 | `swagger` | Official `@nestjs/swagger` OpenAPI UI (`GET /api/docs`), JSON (`GET /api/docs-json`), and YAML (`GET /api/docs-yaml`) with Zod Standard Schema extraction |
 
-## Quick Start with Docker Compose
+## Quick Start with Docker Compose (2 Commands)
 
-1. Copy `.env.example` to `.env` and replace secrets (especially `JWT_SECRET` for non-local environments):
+1. Clone the repository:
    ```bash
-   cp .env.example .env
+   git clone <repo-url> && cd <repo-dir>
    ```
-2. Start PostgreSQL, run migrations (`db-migrate`), start Kafka KRaft (`kafka` + `kafka-init`), start `mock-billers`, and boot `app`:
+2. Start the entire stack — PostgreSQL 16, automatic SQL migrations + idempotent seeding (`db-migrate`), Kafka KRaft + auto-created topics (`kafka-init`), `mock-billers`, and the PayLink API (`app`):
    ```bash
    docker compose up --build
    ```
-3. Seed initial platform account, billers (`ElectroCo`, `AquaCo`, `TopUpNet`), and optional demo users (idempotent):
-   ```bash
-   docker compose exec app npm run db:seed
-   ```
-4. Verify service endpoints:
+   *(Optional: copy `.env.example` to `.env` if you want to customize ports or secrets — all defaults work out of the box.)*
+
+3. Verify service endpoints:
    - Health check: `GET http://localhost:3000/health`
    - Interactive Swagger UI (`@nestjs/swagger`): `GET http://localhost:3000/api/docs`
    - OpenAPI JSON spec: `GET http://localhost:3000/api/docs-json`
