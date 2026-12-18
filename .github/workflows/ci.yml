@@ -2,15 +2,19 @@ name: PayLink CI/CD
 
 on:
   push:
-    branches: ["**"]
+    branches: ['**']
   pull_request:
-    branches: ["main", "master"]
+    branches: ['main', 'master']
   workflow_dispatch:
 
 jobs:
   build-lint-test-images:
     name: Lint, Build, Test, Coverage & Docker Images
     runs-on: ubuntu-latest
+
+    env:
+      NODE_ENV: test
+      JWT_SECRET: 'test-only-secret-key-at-least-32-characters-long'
 
     steps:
       - name: Checkout repository
@@ -19,8 +23,8 @@ jobs:
       - name: Setup Node.js 26
         uses: actions/setup-node@v4
         with:
-          node-version: "26"
-          cache: "npm"
+          node-version: '26'
+          cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
