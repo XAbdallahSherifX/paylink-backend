@@ -59,14 +59,15 @@ jobs:
   deploy-local:
     name: Deploy Full Stack Locally (Self-Hosted Runner)
     needs: build-lint-test-images
-    # Runs automatically on main/master when repository variable ENABLE_LOCAL_DEPLOY='true'
-    # (or manually via workflow_dispatch) so a team laptop self-hosted runner deploys the stack.
     if: >-
       (github.event_name == 'push' &&
         (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
         vars.ENABLE_LOCAL_DEPLOY == 'true') ||
       github.event_name == 'workflow_dispatch'
     runs-on: self-hosted
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
