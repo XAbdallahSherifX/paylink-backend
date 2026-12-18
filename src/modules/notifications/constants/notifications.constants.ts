@@ -13,5 +13,3 @@ export const NOTIFICATION_RETRY_DELAYS_MS = Symbol(
 export const NOTIFICATION_CLOCK = Symbol('NOTIFICATION_CLOCK');
 
 export const PAYMENT_UNKNOWN_EVENT = 'payment.unknown' as const;
-
-export const NOT_IMPLEMENTED_PHASE_2_ERROR = 'NOT_IMPLEMENTED (Phase 2)' as const;

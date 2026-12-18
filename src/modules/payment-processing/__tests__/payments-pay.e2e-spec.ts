@@ -8,7 +8,6 @@ import {
   type INestApplication,
 } from '@nestjs/common';
 import { getDrizzleToken } from '@nestjs/drizzle';
-import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
@@ -62,6 +61,10 @@ import { BillerAdapterFactory } from '../../biller-integration/factory/biller-ad
 import { BillerAdapterRepository } from '../../biller-integration/repositories/biller-adapter.repository.js';
 import { FeeRuleRepository } from '../../fees-commissions/repositories/fee-rule.repository.js';
 import { PromotionRepository } from '../../fees-commissions/repositories/promotion.repository.js';
+import {
+  PAYMENT_EVENT_PUBLISHER,
+  type PaymentEventPublisher,
+} from '../ports/payment-event-publisher.port.js';
 import { PaymentAttemptRepository } from '../repositories/payment-attempt.repository.js';
 import { PaymentRepository } from '../repositories/payment.repository.js';
 import { INITIAL_DISPATCH_ATTEMPT_NUMBER } from '../services/payment-execution.service.js';
@@ -90,7 +93,6 @@ describe('POST /payments (e2e)', () => {
   let mockElectroCo: MockBillerServerHandle;
   let mockAquaCo: MockBillerServerHandle;
   let app: INestApplication;
-  let eventEmitter: EventEmitter2;
 
   let customerToken: string;
   let agentToken: string;
@@ -103,6 +105,17 @@ describe('POST /payments (e2e)', () => {
   let failedEvents: PaymentFailedEvent[] = [];
 
   const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  const mockPaymentEventPublisher: PaymentEventPublisher = {
+    publishCompleted: vi.fn((payload: PaymentCompletedEvent) => {
+      timeline.push(`event:${PAYMENT_EVENTS.COMPLETED}`);
+      completedEvents.push(payload);
+    }),
+    publishFailed: vi.fn((payload: PaymentFailedEvent) => {
+      timeline.push(`event:${PAYMENT_EVENTS.FAILED}`);
+      failedEvents.push(payload);
+    }),
+  };
 
   const mockDrizzle = {
     transaction: vi.fn(async <T>(work: (tx: DrizzleTx) => Promise<T>) => {
@@ -561,6 +574,8 @@ describe('POST /payments (e2e)', () => {
       .useValue(inMemoryPaymentRepo)
       .overrideProvider(PaymentAttemptRepository)
       .useValue(inMemoryAttemptRepo)
+      .overrideProvider(PAYMENT_EVENT_PUBLISHER)
+      .useValue(mockPaymentEventPublisher)
       .compile();
 
     // Configure real ElectroCoAdapter and AquaCoAdapter with a short HTTP
@@ -587,19 +602,6 @@ describe('POST /payments (e2e)', () => {
     app = moduleRef.createNestApplication();
     app.useGlobalPipes(new StandardSchemaValidationPipe());
     await app.init();
-
-    eventEmitter = moduleRef.get(EventEmitter2);
-    eventEmitter.on(
-      PAYMENT_EVENTS.COMPLETED,
-      (payload: PaymentCompletedEvent) => {
-        timeline.push(`event:${PAYMENT_EVENTS.COMPLETED}`);
-        completedEvents.push(payload);
-      },
-    );
-    eventEmitter.on(PAYMENT_EVENTS.FAILED, (payload: PaymentFailedEvent) => {
-      timeline.push(`event:${PAYMENT_EVENTS.FAILED}`);
-      failedEvents.push(payload);
-    });
 
     const accessToken = moduleRef.get<AuthenticationModuleOptions>(
       AUTHENTICATION_MODULE_OPTIONS,

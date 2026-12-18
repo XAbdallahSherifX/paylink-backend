@@ -1,8 +1,11 @@
 import { getDrizzleToken } from '@nestjs/drizzle';
-import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter';
 import { Test } from '@nestjs/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PAYMENT_EVENTS } from '../../../common/constants/events.js';
+import {
+  PAYMENT_EVENTS,
+  type PaymentCompletedEvent,
+  type PaymentFailedEvent,
+} from '../../../common/constants/events.js';
 import type { DrizzleDb, DrizzleTx } from '../../../database/db.types.js';
 import type { Payment } from '../../../database/schema/index.js';
 import type { WalletsService } from '../../accounts-wallet/services/wallets.service.js';
@@ -25,6 +28,10 @@ import { BillerHttpTimeoutError } from '../../biller-integration/errors/biller-i
 import type { BillerAdapterFactory } from '../../biller-integration/factory/biller-adapter.factory.js';
 import type { IBillerAdapter } from '../../biller-integration/interfaces/biller-adapter.interface.js';
 import { PaymentProcessingModule } from '../payment-processing.module.js';
+import {
+  PAYMENT_EVENT_PUBLISHER,
+  type PaymentEventPublisher,
+} from '../ports/payment-event-publisher.port.js';
 import type { PaymentAttemptRepository } from '../repositories/payment-attempt.repository.js';
 import type { PaymentRepository } from '../repositories/payment.repository.js';
 import {
@@ -167,10 +174,12 @@ function createHarness(options: {
     }),
   };
 
-  const eventEmitter = {
-    emit: vi.fn((eventName: string) => {
-      eventsTimeline.push(`event:${eventName}`);
-      return true;
+  const paymentEventPublisher = {
+    publishCompleted: vi.fn((_payload: PaymentCompletedEvent) => {
+      eventsTimeline.push(`event:${PAYMENT_EVENTS.COMPLETED}`);
+    }),
+    publishFailed: vi.fn((_payload: PaymentFailedEvent) => {
+      eventsTimeline.push(`event:${PAYMENT_EVENTS.FAILED}`);
     }),
   };
 
@@ -183,7 +192,7 @@ function createHarness(options: {
     stateMachine,
     billerAdapterFactory as unknown as BillerAdapterFactory,
     walletsService as unknown as WalletsService,
-    eventEmitter as unknown as EventEmitter2,
+    paymentEventPublisher satisfies PaymentEventPublisher,
     DEFAULT_REQUERY_SCHEDULE_CONFIG,
   );
 
@@ -205,7 +214,7 @@ function createHarness(options: {
     adapter,
     adapterPay,
     walletsService,
-    eventEmitter,
+    paymentEventPublisher,
     eventsTimeline,
   };
 }
@@ -286,20 +295,24 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
         harness.fakeTx,
       );
 
-      expect(harness.eventEmitter.emit).toHaveBeenCalledTimes(1);
-      expect(harness.eventEmitter.emit).toHaveBeenCalledWith(
-        PAYMENT_EVENTS.COMPLETED,
-        {
-          paymentId: PAYMENT_ID,
-          paymentReference: 'PAY-20260415-ABCD1234',
-          customerId: CUSTOMER_ID,
-          agentId: null,
-          billAmount: '150.00',
-          serviceFee: '2.50',
-          totalAmount: '152.50',
-          completedAt: NOW,
-        },
-      );
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).toHaveBeenCalledWith({
+        paymentId: PAYMENT_ID,
+        paymentReference: 'PAY-20260415-ABCD1234',
+        customerId: CUSTOMER_ID,
+        agentId: null,
+        billAmount: '150.00',
+        serviceFee: '2.50',
+        totalAmount: '152.50',
+        completedAt: NOW,
+      });
 
       // Strict ordering: external call -> tx start -> wallet -> tx commit -> event emission
       expect(harness.eventsTimeline).toEqual([
@@ -353,8 +366,9 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
         'tx:commit',
         `event:${PAYMENT_EVENTS.COMPLETED}`,
       ]);
-      expect(harness.eventEmitter.emit).toHaveBeenCalledWith(
-        PAYMENT_EVENTS.COMPLETED,
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).toHaveBeenCalledWith(
         expect.objectContaining({
           agentId: AGENT_ID,
           totalAmount: '202.50',
@@ -414,7 +428,12 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
       expect(
         harness.paymentRepository.updateWithVersion,
       ).not.toHaveBeenCalled();
-      expect(harness.eventEmitter.emit).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
 
       expect(harness.paymentAttemptRepository.save).toHaveBeenCalledWith(
         {
@@ -497,19 +516,23 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
         harness.fakeTx,
       );
 
-      expect(harness.eventEmitter.emit).toHaveBeenCalledTimes(1);
-      expect(harness.eventEmitter.emit).toHaveBeenCalledWith(
-        PAYMENT_EVENTS.FAILED,
-        {
-          paymentId: PAYMENT_ID,
-          paymentReference: 'PAY-20260415-ABCD1234',
-          customerId: CUSTOMER_ID,
-          totalAmount: '152.50',
-          failureReason:
-            'This biller account is currently inactive or suspended.',
-          failedAt: NOW,
-        },
-      );
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).toHaveBeenCalledWith({
+        paymentId: PAYMENT_ID,
+        paymentReference: 'PAY-20260415-ABCD1234',
+        customerId: CUSTOMER_ID,
+        totalAmount: '152.50',
+        failureReason:
+          'This biller account is currently inactive or suspended.',
+        failedAt: NOW,
+      });
 
       expect(harness.eventsTimeline).toEqual([
         'adapter:pay',
@@ -590,7 +613,12 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
         harness.fakeTx,
       );
 
-      expect(harness.eventEmitter.emit).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
     });
 
     it('enforces the explicit 10-second timeout ceiling when an adapter hangs without resolving', async () => {
@@ -612,7 +640,12 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
       expect(res.payment.status).toBe('Unknown');
       expect(res.nextRetryAt?.toISOString()).toBe('2026-04-15T12:01:10.000Z');
       expect(harness.walletsService.releaseHold).not.toHaveBeenCalled();
-      expect(harness.eventEmitter.emit).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
       expect(harness.paymentAttemptRepository.save).toHaveBeenCalledWith(
         expect.objectContaining({
           attemptNumber: 0,
@@ -647,7 +680,12 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
       expect(
         techErrorHarness.walletsService.releaseHold,
       ).not.toHaveBeenCalled();
-      expect(techErrorHarness.eventEmitter.emit).not.toHaveBeenCalled();
+      expect(
+        techErrorHarness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        techErrorHarness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
       expect(
         techErrorHarness.paymentAttemptRepository.save,
       ).toHaveBeenCalledWith(
@@ -706,10 +744,15 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
       expect(
         harness.paymentRepository.updateWithVersion,
       ).not.toHaveBeenCalled();
-      expect(harness.eventEmitter.emit).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
     });
 
-    it('never emits PAYMENT_EVENTS when the DB transaction fails to commit', async () => {
+    it('never publishes PAYMENT_EVENTS when the DB transaction fails to commit', async () => {
       const harness = createHarness({
         commitError: new Error('DB commit failed'),
       });
@@ -718,7 +761,12 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
         harness.service.dispatchAndResolvePayment(harness.dispatchInput, NOW),
       ).rejects.toThrow('DB commit failed');
 
-      expect(harness.eventEmitter.emit).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishCompleted,
+      ).not.toHaveBeenCalled();
+      expect(
+        harness.paymentEventPublisher.publishFailed,
+      ).not.toHaveBeenCalled();
       expect(harness.eventsTimeline).toEqual([
         'adapter:pay',
         'tx:start',
@@ -727,11 +775,13 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
       ]);
     });
 
-    it('does not fail an already-committed payment if an event listener throws synchronously', async () => {
+    it('does not fail an already-committed payment if the publisher throws synchronously', async () => {
       const harness = createHarness({});
-      harness.eventEmitter.emit.mockImplementationOnce(() => {
-        throw new Error('Notification listener crashed');
-      });
+      harness.paymentEventPublisher.publishCompleted.mockImplementationOnce(
+        () => {
+          throw new Error('Publisher failed synchronously');
+        },
+      );
 
       const res = await harness.service.dispatchAndResolvePayment(
         harness.dispatchInput,
@@ -744,9 +794,9 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
   });
 
   describe('NestJS module registration', () => {
-    it('exports PaymentExecutionService from PaymentProcessingModule and injects EventEmitter2 when EventEmitterModule is loaded', async () => {
+    it('exports PaymentExecutionService and PAYMENT_EVENT_PUBLISHER from PaymentProcessingModule without requiring a Kafka broker', async () => {
       const moduleRef = await Test.createTestingModule({
-        imports: [EventEmitterModule.forRoot(), PaymentProcessingModule],
+        imports: [PaymentProcessingModule],
       })
         .useMocker((token) => {
           if (token === getDrizzleToken()) {
@@ -757,7 +807,11 @@ describe('PaymentExecutionService (FR-09, FR-12, FR-13, Hard Cases 2 & 3)', () =
         .compile();
 
       const resolved = moduleRef.get(PaymentExecutionService);
+      const publisher = moduleRef.get<PaymentEventPublisher>(
+        PAYMENT_EVENT_PUBLISHER,
+      );
       expect(resolved).toBeInstanceOf(PaymentExecutionService);
+      expect(publisher).toBeDefined();
       await moduleRef.close();
     });
   });

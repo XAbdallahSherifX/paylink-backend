@@ -7,12 +7,15 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
-import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   PAYMENT_EVENTS,
   type PaymentCompletedEvent,
   type PaymentFailedEvent,
 } from '../../../common/constants/events.js';
+import {
+  PAYMENT_EVENT_PUBLISHER,
+  type PaymentEventPublisher,
+} from '../ports/payment-event-publisher.port.js';
 import { isPositiveMoney, toMoney } from '../../../common/utils/money.util.js';
 import type { DrizzleDb } from '../../../database/db.types.js';
 import type { Payment } from '../../../database/schema/index.js';
@@ -144,7 +147,8 @@ export class PaymentExecutionService {
     private readonly billerAdapterFactory: BillerAdapterFactory,
     private readonly walletsService: WalletsService,
     @Optional()
-    private readonly eventEmitter?: EventEmitter2,
+    @Inject(PAYMENT_EVENT_PUBLISHER)
+    private readonly paymentEventPublisher?: PaymentEventPublisher,
     @Optional()
     @Inject(REQUERY_SCHEDULE_CONFIG)
     requerySchedule?: RequeryScheduleConfig,
@@ -669,18 +673,22 @@ export class PaymentExecutionService {
   }
 
   private emitPostCommitEvent(event: PostCommitEvent): void {
-    if (!this.eventEmitter) {
+    if (!this.paymentEventPublisher) {
       this.logger.warn(
-        `EventEmitter2 is not configured; skipped post-commit event "${event.eventName}" for payment ${event.payload.paymentReference}`,
+        `PaymentEventPublisher is not configured; skipped post-commit event "${event.eventName}" for payment ${event.payload.paymentReference}`,
       );
       return;
     }
 
     try {
-      this.eventEmitter.emit(event.eventName, event.payload);
+      if (event.eventName === PAYMENT_EVENTS.COMPLETED) {
+        this.paymentEventPublisher.publishCompleted(event.payload);
+      } else {
+        this.paymentEventPublisher.publishFailed(event.payload);
+      }
     } catch (error) {
       this.logger.error(
-        `Post-commit event "${event.eventName}" emission failed for payment ${event.payload.paymentReference}`,
+        `Post-commit event "${event.eventName}" publishing failed for payment ${event.payload.paymentReference}`,
         error instanceof Error ? error.stack : String(error),
       );
     }

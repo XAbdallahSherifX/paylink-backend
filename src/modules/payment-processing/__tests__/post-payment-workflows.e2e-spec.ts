@@ -730,12 +730,17 @@ describe('Post-Payment Workflows — Cross-Cutting E2E Regression Suite (Hard Ca
       {
         notificationId: randomUUID(),
         paymentId: agentUnknown.paymentId,
+        paymentReference: agentUnknown.paymentReference,
         userId: AGENT_ID,
+        outcome: 'Completed',
         channel: 'Push',
         recipientAddress: 'agent-device-1',
         messageBody: 'Payment confirmed via reconciliation.',
-        status: 'Sent',
+        status: 'Delivered',
         retryCount: 0,
+        lastError: null,
+        nextRetryAt: null,
+        deliveredAt: BASE_TIME,
         createdAt: BASE_TIME,
       },
     ];

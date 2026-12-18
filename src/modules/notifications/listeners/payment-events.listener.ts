@@ -1,21 +1,29 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { OnEvent } from '@nestjs/event-emitter';
+import { Controller, Logger, UseFilters, UsePipes } from '@nestjs/common';
+import { EventPattern, Payload } from '@nestjs/microservices';
+import { PAYMENT_KAFKA_TOPICS } from '../../../common/messaging/kafka.config.js';
 import {
   PAYMENT_EVENTS,
   type PaymentCompletedNotificationEvent,
   type PaymentFailedNotificationEvent,
 } from '../contracts/payment-events.contract.js';
 import { NotificationsService } from '../notifications.service.js';
+import {
+  KafkaPoisonMessageFilter,
+  PaymentCompletedWirePipe,
+  PaymentFailedWirePipe,
+} from '../pipes/payment-event-wire.pipes.js';
 
-@Injectable()
+@Controller()
+@UseFilters(new KafkaPoisonMessageFilter())
 export class PaymentEventsListener {
   private readonly logger = new Logger(PaymentEventsListener.name);
 
   constructor(private readonly notificationsService: NotificationsService) {}
 
-  @OnEvent(PAYMENT_EVENTS.COMPLETED, { async: true })
+  @EventPattern(PAYMENT_KAFKA_TOPICS.COMPLETED)
+  @UsePipes(new PaymentCompletedWirePipe())
   async onPaymentCompleted(
-    event: PaymentCompletedNotificationEvent,
+    @Payload() event: PaymentCompletedNotificationEvent,
   ): Promise<void> {
     try {
       await this.notificationsService.handlePaymentCompleted(event);
@@ -27,9 +35,10 @@ export class PaymentEventsListener {
     }
   }
 
-  @OnEvent(PAYMENT_EVENTS.FAILED, { async: true })
+  @EventPattern(PAYMENT_KAFKA_TOPICS.FAILED)
+  @UsePipes(new PaymentFailedWirePipe())
   async onPaymentFailed(
-    event: PaymentFailedNotificationEvent,
+    @Payload() event: PaymentFailedNotificationEvent,
   ): Promise<void> {
     try {
       await this.notificationsService.handlePaymentFailed(event);

@@ -1,4 +1,3 @@
-import { EventEmitter2 } from '@nestjs/event-emitter';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -52,6 +51,7 @@ import type { PromotionRepository } from '../../fees-commissions/repositories/pr
 import type { FraudChecksService } from '../../fraud-checks/fraud-checks.service.js';
 import type { CreatePaymentDto } from '../dto/create-payment.dto.js';
 import { IdempotencyConflictException } from '../errors/payment-processing.errors.js';
+import type { PaymentEventPublisher } from '../ports/payment-event-publisher.port.js';
 import type { PaymentAttemptRepository } from '../repositories/payment-attempt.repository.js';
 import type { PaymentRepository } from '../repositories/payment.repository.js';
 import {
@@ -541,18 +541,16 @@ function createEndToEndUnitHarness(options?: {
     validatePayment: vi.fn(async () => ({ passed: true as const })),
   };
 
-  const eventEmitter = new EventEmitter2();
-  eventEmitter.on(
-    PAYMENT_EVENTS.COMPLETED,
-    (payload: PaymentCompletedEvent) => {
+  const paymentEventPublisher: PaymentEventPublisher = {
+    publishCompleted: vi.fn((payload: PaymentCompletedEvent) => {
       timeline.push(`event:${PAYMENT_EVENTS.COMPLETED}`);
       emittedCompleted.push(payload);
-    },
-  );
-  eventEmitter.on(PAYMENT_EVENTS.FAILED, (payload: PaymentFailedEvent) => {
-    timeline.push(`event:${PAYMENT_EVENTS.FAILED}`);
-    emittedFailed.push(payload);
-  });
+    }),
+    publishFailed: vi.fn((payload: PaymentFailedEvent) => {
+      timeline.push(`event:${PAYMENT_EVENTS.FAILED}`);
+      emittedFailed.push(payload);
+    }),
+  };
 
   const paymentStateMachine = new PaymentStateMachine();
 
@@ -585,7 +583,7 @@ function createEndToEndUnitHarness(options?: {
     paymentStateMachine,
     billerAdapterFactory as unknown as BillerAdapterFactory,
     walletsService as unknown as WalletsService,
-    eventEmitter,
+    paymentEventPublisher,
     DEFAULT_REQUERY_SCHEDULE_CONFIG,
   );
 
