@@ -236,19 +236,15 @@ export class WalletsService {
       );
 
       const lockedWallet = await this.lockWalletByUserId(customer.userId, tx);
-      const {
-        topUp,
-        referenceCode,
-        previousBalances,
-        updatedBalances,
-      } = await this.executeCompletedTopUpCredit({
-        wallet: lockedWallet,
-        sourceType: 'SimulatedCard',
-        amount: canonicalAmount,
-        externalReference: authResult.externalReference,
-        referencePrefix: 'TOP-CARD',
-        tx,
-      });
+      const { topUp, referenceCode, previousBalances, updatedBalances } =
+        await this.executeCompletedTopUpCredit({
+          wallet: lockedWallet,
+          sourceType: 'SimulatedCard',
+          amount: canonicalAmount,
+          externalReference: authResult.externalReference,
+          referencePrefix: 'TOP-CARD',
+          tx,
+        });
 
       await this.auditService.logAction(
         {
@@ -344,19 +340,15 @@ export class WalletsService {
         dto.externalReference?.trim() ||
         `AGT-CASH-${randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`;
 
-      const {
-        topUp,
-        referenceCode,
-        previousBalances,
-        updatedBalances,
-      } = await this.executeCompletedTopUpCredit({
-        wallet: lockedWallet,
-        sourceType: 'AgentCash',
-        amount: canonicalAmount,
-        externalReference,
-        referencePrefix: 'TOP-CASH',
-        tx,
-      });
+      const { topUp, referenceCode, previousBalances, updatedBalances } =
+        await this.executeCompletedTopUpCredit({
+          wallet: lockedWallet,
+          sourceType: 'AgentCash',
+          amount: canonicalAmount,
+          externalReference,
+          referencePrefix: 'TOP-CASH',
+          tx,
+        });
 
       await this.auditService.logAction(
         {
@@ -934,6 +926,244 @@ export class WalletsService {
     return commissionEntry;
   }
 
+  /**
+   * Reverses a finalized (`Completed`) payment under the Support-approved FR-27
+   * refund workflow inside the caller's active `tx`:
+   * - Appends a positive `'Refund'` entry (`+totalAmount`) crediting the funding wallet.
+   * - Offsets PayLink's `FEE_INCOME` account via a negative `'FeeReversal'` entry
+   *   when `feeAmount > 0.00`.
+   * - Offsets previously credited agent commission via a negative `'Commission'`
+   *   entry when `agentCommission > 0.00`.
+   */
+  async refundCompletedPayment(
+    walletId: string,
+    totalAmount: string,
+    feeAmount: string,
+    agentCommission: string,
+    triggerId: string,
+    tx: DrizzleTx,
+    options?: LedgerOperationOptions,
+  ): Promise<{
+    readonly refundEntry: LedgerEntry;
+    readonly commissionReversalEntry: LedgerEntry | null;
+    readonly platformFeeReversalEntry: PlatformLedgerEntry | null;
+    readonly balances: ComputedWalletBalances;
+  }> {
+    this.assertActiveTransaction(tx, 'refundCompletedPayment');
+    const validWalletId = this.parseUuid(walletId, 'walletId');
+    const validTriggerId = this.parseUuid(triggerId, 'triggerId');
+    const canonicalTotal = this.parsePositiveAmount(totalAmount);
+    const canonicalFee = this.parseNonNegativeAmount(feeAmount);
+    const canonicalCommission = this.parseNonNegativeAmount(agentCommission);
+
+    if (compareMoney(canonicalFee, canonicalTotal) >= 0) {
+      throw new BadRequestException(
+        'Fee amount must be strictly less than total amount',
+      );
+    }
+
+    const hasPositiveFee = isPositiveMoney(canonicalFee);
+    const hasPositiveCommission = isPositiveMoney(canonicalCommission);
+    const resolved = this.resolveLedgerOptions(
+      validTriggerId,
+      'Support-approved post-completion refund reversed to funding wallet',
+      options,
+    );
+
+    const lockedWallet = await this.lockWalletOrThrow(validWalletId, tx);
+    const alreadyRefunded =
+      await this.ledgerEntryRepository.existsByTriggerAndType(
+        validWalletId,
+        validTriggerId,
+        'Refund',
+        tx,
+      );
+    if (alreadyRefunded) {
+      throw new ConflictException(
+        'Completed payment has already been refunded for this wallet and trigger',
+      );
+    }
+
+    const previousBalances = await this.ledgerEntryRepository.computeBalances(
+      validWalletId,
+      tx,
+    );
+
+    const netDelta = hasPositiveCommission
+      ? subtractMoney(canonicalTotal, canonicalCommission)
+      : canonicalTotal;
+    const projectedAvailable = addMoney(
+      previousBalances.availableBalance,
+      netDelta,
+    );
+    if (compareMoney(projectedAvailable, '0.00') < 0) {
+      throw new InsufficientFundsException(
+        'Insufficient available balance to offset agent commission reversal',
+        {
+          availableBalance: toMoney(previousBalances.availableBalance),
+          requiredAmount: canonicalCommission,
+        },
+      );
+    }
+    if (compareMoney(projectedAvailable, MAX_EGP_DECIMAL_19_2) > 0) {
+      throw new BadRequestException(
+        'Refund credit exceeds maximum supported DECIMAL(19, 2) balance',
+      );
+    }
+
+    let feeAccountId: string | null = null;
+    let previousPlatformBalance: string | null = null;
+    let updatedPlatformBalance: string | null = null;
+
+    if (hasPositiveFee) {
+      const feeAccount = await this.platformLedgerRepository.findAccountByCode(
+        'FEE_INCOME',
+        tx,
+      );
+      if (!feeAccount) {
+        throw new InternalServerErrorException(
+          'Platform FEE_INCOME account is not provisioned',
+        );
+      }
+
+      const duplicateFeeReversal =
+        await this.platformLedgerRepository.existsByTriggerAndType(
+          feeAccount.accountId,
+          validTriggerId,
+          'FeeReversal',
+          tx,
+        );
+      if (duplicateFeeReversal) {
+        throw new ConflictException(
+          'Platform fee income has already been reversed for this trigger',
+        );
+      }
+
+      previousPlatformBalance =
+        await this.platformLedgerRepository.computeBalanceByAccountId(
+          feeAccount.accountId,
+          tx,
+        );
+      feeAccountId = feeAccount.accountId;
+    }
+
+    const refundEntry = await this.ledgerEntryRepository.append(
+      {
+        walletId: validWalletId,
+        triggerId: validTriggerId,
+        entryType: 'Refund',
+        amount: canonicalTotal,
+        referenceCode: resolved.referenceCode,
+      },
+      tx,
+    );
+
+    let commissionReversalEntry: LedgerEntry | null = null;
+    if (hasPositiveCommission) {
+      commissionReversalEntry = await this.ledgerEntryRepository.append(
+        {
+          walletId: validWalletId,
+          triggerId: validTriggerId,
+          entryType: 'Commission',
+          amount: `-${canonicalCommission}`,
+          referenceCode: resolved.referenceCode,
+        },
+        tx,
+      );
+    }
+
+    let platformFeeReversalEntry: PlatformLedgerEntry | null = null;
+    if (hasPositiveFee && feeAccountId !== null) {
+      platformFeeReversalEntry = await this.platformLedgerRepository.append(
+        {
+          accountId: feeAccountId,
+          triggerId: validTriggerId,
+          entryType: 'FeeReversal',
+          amount: `-${canonicalFee}`,
+          referenceCode: resolved.referenceCode,
+        },
+        tx,
+      );
+      updatedPlatformBalance =
+        await this.platformLedgerRepository.computeBalanceByAccountId(
+          feeAccountId,
+          tx,
+        );
+    }
+
+    const updatedBalances = await this.syncWalletBalancesFromLedger(
+      lockedWallet,
+      tx,
+    );
+
+    await this.auditService.logAction(
+      this.buildMoneyMovementAudit({
+        actor: resolved.actor,
+        targetEntity: AUDIT_TARGET_ENTITIES.Wallet,
+        targetId: validWalletId,
+        reason: resolved.reason,
+        oldValue: {
+          availableBalance: toMoney(previousBalances.availableBalance),
+          heldBalance: toMoney(previousBalances.heldBalance),
+        },
+        newValue: {
+          operation: 'refundCompletedPayment',
+          triggerId: validTriggerId,
+          referenceCode: resolved.referenceCode,
+          refundAmount: canonicalTotal,
+          feeReversalAmount: hasPositiveFee ? canonicalFee : '0.00',
+          commissionReversalAmount: hasPositiveCommission
+            ? canonicalCommission
+            : '0.00',
+          refundEntryId: refundEntry.entryId,
+          commissionReversalEntryId: commissionReversalEntry?.entryId ?? null,
+          availableBalance: toMoney(updatedBalances.availableBalance),
+          heldBalance: toMoney(updatedBalances.heldBalance),
+        },
+      }),
+      tx,
+    );
+
+    if (
+      hasPositiveFee &&
+      feeAccountId !== null &&
+      platformFeeReversalEntry !== null
+    ) {
+      await this.auditService.logAction(
+        this.buildMoneyMovementAudit({
+          actor: resolved.actor,
+          targetEntity: AUDIT_TARGET_ENTITIES.PlatformAccount,
+          targetId: feeAccountId,
+          reason: resolved.reason,
+          oldValue: {
+            platformAccountId: feeAccountId,
+            accountCode: 'FEE_INCOME',
+            balance: toMoney(previousPlatformBalance ?? '0.00'),
+          },
+          newValue: {
+            operation: 'refundCompletedPayment',
+            triggerId: validTriggerId,
+            referenceCode: resolved.referenceCode,
+            platformLedgerEntryId: platformFeeReversalEntry.entryId,
+            feeReversalAmount: canonicalFee,
+            balance: toMoney(updatedPlatformBalance ?? '0.00'),
+          },
+        }),
+        tx,
+      );
+    }
+
+    return {
+      refundEntry,
+      commissionReversalEntry,
+      platformFeeReversalEntry,
+      balances: {
+        availableBalance: toMoney(updatedBalances.availableBalance),
+        heldBalance: toMoney(updatedBalances.heldBalance),
+      },
+    };
+  }
+
   private assertActiveTransaction(tx: DrizzleTx, operation: string): void {
     if (!tx) {
       throw new Error(
@@ -1048,7 +1278,10 @@ export class WalletsService {
     walletId: string,
     tx: DrizzleTx,
   ): Promise<Wallet> {
-    const lockedWallet = await this.walletRepository.findForUpdate(walletId, tx);
+    const lockedWallet = await this.walletRepository.findForUpdate(
+      walletId,
+      tx,
+    );
     if (!lockedWallet) {
       throw new NotFoundException('Wallet not found');
     }
@@ -1228,15 +1461,24 @@ export class WalletsService {
     previousBalances: ComputedWalletBalances;
     updatedBalances: ComputedWalletBalances;
   }> {
-    const { wallet, sourceType, amount, externalReference, referencePrefix, tx } =
-      params;
+    const {
+      wallet,
+      sourceType,
+      amount,
+      externalReference,
+      referencePrefix,
+      tx,
+    } = params;
 
     const previousBalances = await this.ledgerEntryRepository.computeBalances(
       wallet.walletId,
       tx,
     );
 
-    const projectedBalance = addMoney(previousBalances.availableBalance, amount);
+    const projectedBalance = addMoney(
+      previousBalances.availableBalance,
+      amount,
+    );
     if (compareMoney(projectedBalance, MAX_EGP_DECIMAL_19_2) > 0) {
       throw new BadRequestException(
         'Top-up amount exceeds maximum supported wallet balance',
