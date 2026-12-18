@@ -35,7 +35,7 @@ describe('@nestjs/swagger real OpenAPI document & Swagger UI (e2e/integration)',
   });
 
   afterAll(async () => {
-    await app.close();
+    await app?.close();
   });
 
   it('serves real Swagger UI HTML at GET /api/docs', async () => {

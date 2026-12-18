@@ -11,6 +11,9 @@ jobs:
   build-lint-test-images:
     name: Lint, Build, Test, Coverage & Docker Images
     runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://paylink:paylink_dev_pass@localhost:5432/paylink_db
+      JWT_SECRET: Pxb2V3eB2gyRBwyF1h4+2FExMmFxtDo4mExkZnsR+Xc=
 
     env:
       NODE_ENV: test
