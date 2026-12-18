@@ -218,6 +218,7 @@ function createReconUnitHarness(): ReconUnitHarness {
         settlementDate: file.settlementDate,
         fileName: file.fileName,
         status: file.status ?? 'Uploaded',
+        errorMessage: file.errorMessage ?? null,
         processedAt: file.processedAt ?? null,
       };
       filesStore.set(fileId, saved);
@@ -234,10 +235,15 @@ function createReconUnitHarness(): ReconUnitHarness {
         reconItemId: item.reconItemId ?? randomUUID(),
         fileId: item.fileId,
         paymentId: item.paymentId ?? null,
+        paymentReference: item.paymentReference ?? null,
         billerReference: item.billerReference,
         billerAmount: item.billerAmount ?? null,
         paylinkAmount: item.paylinkAmount ?? null,
+        paylinkStatus: item.paylinkStatus ?? null,
+        billerStatus: item.billerStatus ?? null,
         discrepancyType: item.discrepancyType,
+        category: item.category ?? null,
+        description: item.description ?? null,
         isResolved: item.isResolved ?? false,
       }));
       const fileId = saved[0].fileId;
@@ -819,7 +825,7 @@ describe('ReconciliationService & NightlyReconciliationJob (Unit Tests — FR-26
       expect(report.discrepancies).toHaveLength(1);
       expect(report.discrepancies[0]).toMatchObject({
         paymentReference: 'PAY-20261123-0001',
-        category: 'DuplicateLineInFile',
+        category: 'DuplicateInSettlement',
         isResolved: false,
       });
 

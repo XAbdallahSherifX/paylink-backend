@@ -125,6 +125,8 @@ export type NotificationOutcome =
 export const settlementFileStatusEnum = pgEnum('settlement_file_status', [
   'Uploaded',
   'Reconciled',
+  'Missing',
+  'Rejected',
 ]);
 export type SettlementFileStatus =
   (typeof settlementFileStatusEnum.enumValues)[number];
@@ -135,6 +137,7 @@ export const discrepancyTypeEnum = pgEnum('discrepancy_type', [
   'MissingInBiller',
   'StatusMismatch',
   'AmountMismatch',
+  'DuplicateInFile',
 ]);
 export type DiscrepancyType = (typeof discrepancyTypeEnum.enumValues)[number];
 

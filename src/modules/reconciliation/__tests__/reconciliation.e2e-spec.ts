@@ -327,6 +327,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
           settlementDate: file.settlementDate,
           fileName: file.fileName,
           status: file.status ?? 'Uploaded',
+          errorMessage: file.errorMessage ?? null,
           processedAt: file.processedAt ?? null,
         };
         filesStore.set(fileId, saved);
@@ -341,10 +342,15 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
           reconItemId: item.reconItemId ?? randomUUID(),
           fileId: item.fileId,
           paymentId: item.paymentId ?? null,
+          paymentReference: item.paymentReference ?? null,
           billerReference: item.billerReference,
           billerAmount: item.billerAmount ?? null,
           paylinkAmount: item.paylinkAmount ?? null,
+          paylinkStatus: item.paylinkStatus ?? null,
+          billerStatus: item.billerStatus ?? null,
           discrepancyType: item.discrepancyType,
+          category: item.category ?? null,
+          description: item.description ?? null,
           isResolved: item.isResolved ?? false,
         }));
         const fileId = saved[0].fileId;
@@ -471,7 +477,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
   });
 
-  it('Scenario 1 (Clean match): POST /reconciliation/run matches 3 ElectroCo payments totaling 550.00 EGP with 0 discrepancies', async () => {
+  it('Scenario 1 (Clean match): POST /reconciliation/upload matches 3 ElectroCo payments totaling 550.00 EGP with 0 discrepancies', async () => {
     seedPayment({
       paymentReference: 'PAY-20261123-0001',
       billAmount: '350.00',
@@ -492,7 +498,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const response = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: ELECTROCO_BILLER_ID,
@@ -537,7 +543,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const response = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: AQUACO_BILLER_ID,
@@ -576,7 +582,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const response = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: ELECTROCO_BILLER_ID,
@@ -632,7 +638,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const response = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: AQUACO_BILLER_ID,
@@ -678,7 +684,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const response = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: ELECTROCO_BILLER_ID,
@@ -725,7 +731,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
         'CompletedMissingInSettlement',
         'UnknownToPayLink',
         'AmountMismatch',
-        'DuplicateLineInFile',
+        'DuplicateInSettlement',
       ]),
     );
 
@@ -764,7 +770,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     };
 
     const first = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send(payload)
       .expect(200);
@@ -773,7 +779,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     expect(completedEvents).toHaveLength(1);
 
     const second = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send(payload)
       .expect(200);
@@ -849,7 +855,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const response = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: ELECTROCO_BILLER_ID,
@@ -878,7 +884,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     });
 
     const runRes = await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${supportToken}`)
       .send({
         billerId: ELECTROCO_BILLER_ID,
@@ -931,7 +937,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
       .expect(403);
 
     await request(app.getHttpServer())
-      .post('/reconciliation/run')
+      .post('/reconciliation/upload')
       .set('Authorization', `Bearer ${customerToken}`)
       .send({
         billerId: ELECTROCO_BILLER_ID,
@@ -941,7 +947,7 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
       })
       .expect(403);
 
-    // Agent -> 403 Forbidden
+    // Agent -> 403 Forbidden on reports, discrepancies, and upload
     await request(app.getHttpServer())
       .get(`/reconciliation/reports/${SETTLEMENT_DATE}`)
       .set('Authorization', `Bearer ${agentToken}`)
@@ -952,7 +958,40 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
       .set('Authorization', `Bearer ${agentToken}`)
       .expect(403);
 
-    // Admin -> 403 Forbidden (strictly Support review endpoint)
+    await request(app.getHttpServer())
+      .post('/reconciliation/upload')
+      .set('Authorization', `Bearer ${agentToken}`)
+      .send({
+        billerId: ELECTROCO_BILLER_ID,
+        settlementDate: SETTLEMENT_DATE,
+        fileName: 'x.csv',
+        content: 'a',
+      })
+      .expect(403);
+
+    // Admin -> 200 OK on POST /reconciliation/upload (Support/Admin), 403 Forbidden on GET /reconciliation/reports/:date (Support-only)
+    await request(app.getHttpServer())
+      .post('/reconciliation/upload')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        billerId: ELECTROCO_BILLER_ID,
+        settlementDate: SETTLEMENT_DATE,
+        fileName: 'electroco-2026-11-23.csv',
+        content: buildCsv([
+          {
+            paymentReference: p1.paymentReference,
+            billerReference: 'ELC-1',
+            billAmount: '100.00',
+          },
+          {
+            paymentReference: pFailed.paymentReference,
+            billerReference: 'ELC-2',
+            billAmount: '200.00',
+          },
+        ]),
+      })
+      .expect(200);
+
     await request(app.getHttpServer())
       .get(`/reconciliation/reports/${SETTLEMENT_DATE}`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -962,5 +1001,39 @@ describe('ReconciliationController & Full Pipeline (E2E — FR-26)', () => {
     await request(app.getHttpServer())
       .get(`/reconciliation/reports/${SETTLEMENT_DATE}`)
       .expect(401);
+  });
+
+  it('HTTP validation & 404 edge cases: rejects invalid date/UUID params (400) and unknown fileId (404)', async () => {
+    // Invalid calendar date on GET /reconciliation/reports/:date -> 400
+    await request(app.getHttpServer())
+      .get('/reconciliation/reports/2026-02-29')
+      .set('Authorization', `Bearer ${supportToken}`)
+      .expect(400);
+
+    // Invalid UUID on GET /reconciliation/files/:fileId/discrepancies -> 400
+    await request(app.getHttpServer())
+      .get('/reconciliation/files/not-a-uuid/discrepancies')
+      .set('Authorization', `Bearer ${supportToken}`)
+      .expect(400);
+
+    // Non-existent UUID on GET /reconciliation/files/:fileId/discrepancies -> 404
+    await request(app.getHttpServer())
+      .get(
+        '/reconciliation/files/00000000-0000-4000-8000-000000009999/discrepancies',
+      )
+      .set('Authorization', `Bearer ${supportToken}`)
+      .expect(404);
+
+    // Invalid DTO body on POST /reconciliation/upload -> 400
+    await request(app.getHttpServer())
+      .post('/reconciliation/upload')
+      .set('Authorization', `Bearer ${supportToken}`)
+      .send({
+        billerId: 'not-a-uuid',
+        settlementDate: 'bad-date',
+        fileName: '',
+        content: '',
+      })
+      .expect(400);
   });
 });

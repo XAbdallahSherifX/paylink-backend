@@ -43,6 +43,13 @@
       "when": 1797635600000,
       "tag": "0005_notifications_delivery_tracking",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797552301895,
+      "tag": "0006_reconciliation_status_and_details",
+      "breakpoints": true
     }
   ]
 }

@@ -26,11 +26,11 @@ import { ReconciliationService } from '../services/reconciliation.service.js';
 export class ReconciliationController {
   constructor(private readonly reconciliationService: ReconciliationService) {}
 
-  @Post('run')
+  @Post('upload')
   @Authenticate()
-  @Can(RolePolicy, 'support')
+  @Can(RolePolicy, 'supportOrAdmin')
   @HttpCode(HttpStatus.OK)
-  async runReconciliation(
+  async uploadSettlementFile(
     @CurrentUser() actor: AuthenticatedUser,
     @Body({ schema: runReconciliationDtoSchema }) dto: RunReconciliationDto,
   ): Promise<ReconciliationFileReportDto> {

@@ -1,14 +1,17 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import type { DailyReconciliationReportDto } from '../dto/reconciliation.dto.js';
 import { ReconciliationService } from '../services/reconciliation.service.js';
 
 /**
  * Nightly reconciliation cron job running at 02:00 Africa/Cairo time
- * to reconcile the previous Africa/Cairo calendar date across all active billers.
+ * to reconcile staged settlement files for the prior Africa/Cairo calendar date
+ * across all active billers.
  */
 @Injectable()
 export class NightlyReconciliationJob {
+  private readonly logger = new Logger(NightlyReconciliationJob.name);
+
   constructor(private readonly reconciliationService: ReconciliationService) {}
 
   @Cron('0 2 * * *', {
@@ -16,10 +19,23 @@ export class NightlyReconciliationJob {
     timeZone: 'Africa/Cairo',
   })
   async handleNightlyReconciliation(
-    _settlementDate?: string,
+    settlementDate?: string,
   ): Promise<DailyReconciliationReportDto> {
-    throw new Error(
-      'NightlyReconciliationJob.handleNightlyReconciliation is not implemented yet',
+    this.logger.log(
+      `Starting nightly reconciliation job${settlementDate ? ` for ${settlementDate}` : ' for prior Africa/Cairo date'}`,
     );
+
+    const report =
+      await this.reconciliationService.runNightlyReconciliation(settlementDate);
+
+    this.logger.log(
+      `Completed nightly reconciliation for ${report.settlementDate}: ` +
+        `${report.summary.reconciledBillers}/${report.summary.totalBillers} billers reconciled, ` +
+        `${report.summary.missingBillers} missing, ${report.summary.rejectedFiles} rejected, ` +
+        `${report.summary.matchedCount} matched (${report.summary.matchedTotalAmount} EGP), ` +
+        `${report.summary.discrepancyCount} discrepancies`,
+    );
+
+    return report;
   }
 }

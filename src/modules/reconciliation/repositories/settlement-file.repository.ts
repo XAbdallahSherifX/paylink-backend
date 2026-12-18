@@ -48,6 +48,21 @@ export class SettlementFileRepository {
     return rows[0] ?? null;
   }
 
+  async findByDate(
+    settlementDate: string | Date,
+    tx?: DbExecutor,
+  ): Promise<SettlementFile[]> {
+    const executor = tx ?? this.db;
+    const normalizedDate =
+      settlementDate instanceof Date
+        ? settlementDate.toISOString().slice(0, 10)
+        : settlementDate;
+    return executor
+      .select()
+      .from(settlementFiles)
+      .where(eq(settlementFiles.settlementDate, normalizedDate));
+  }
+
   async save(
     file: NewSettlementFile,
     tx?: DbExecutor,
@@ -61,6 +76,7 @@ export class SettlementFileRepository {
         set: {
           fileName: file.fileName,
           status: file.status,
+          errorMessage: file.errorMessage,
           processedAt: file.processedAt,
         },
       })
