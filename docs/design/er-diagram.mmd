@@ -1,0 +1,255 @@
+erDiagram
+    %% =========================================================================
+    %% PayLink Backend — Entity Relationship Diagram (100% Drizzle Schema Mirror)
+    %% Source: src/database/schema/*.schema.ts (20 PostgreSQL 16 Tables)
+    %% =========================================================================
+
+    %% 1. Accounts & Wallet Module
+    users {
+        uuid user_id PK
+        varchar_255 full_name "NOT NULL"
+        varchar_32 phone_number UK "NOT NULL"
+        varchar_255 email UK "NOT NULL, lower(email) UK"
+        text password_hash "NOT NULL"
+        user_role role "Customer|Agent|Support|Admin"
+        verification_level verification_level "Basic|Verified"
+        boolean is_blocked "DEFAULT false"
+        timestamptz blocked_until "NULLABLE"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    wallets {
+        uuid wallet_id PK
+        uuid user_id FK,UK "RESTRICT"
+        varchar_3 currency "DEFAULT EGP"
+        numeric_19_2 available_balance "CHECK >= 0"
+        numeric_19_2 held_balance "CHECK >= 0"
+        timestamptz updated_at "DEFAULT now()"
+    }
+
+    ledger_entries {
+        uuid entry_id PK "APPEND-ONLY TRIGGER"
+        uuid wallet_id FK "RESTRICT"
+        uuid trigger_id "Payment or TopUp UUID"
+        ledger_entry_type entry_type "TopUp|Hold|Release|Debit|Fee|Commission|Refund"
+        numeric_19_2 amount "NOT NULL"
+        varchar_128 reference_code "NOT NULL"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    wallet_topups {
+        uuid topup_id PK
+        uuid wallet_id FK "RESTRICT"
+        wallet_topup_source source_type "SimulatedCard|AgentCash"
+        numeric_19_2 amount "CHECK > 0"
+        wallet_topup_status status "Completed|Failed"
+        varchar_255 external_reference "NULLABLE"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    platform_accounts {
+        uuid account_id PK
+        platform_account_code account_code UK "FEE_INCOME"
+        varchar_3 currency "DEFAULT EGP"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    platform_ledger_entries {
+        uuid entry_id PK "APPEND-ONLY TRIGGER"
+        uuid account_id FK "RESTRICT"
+        uuid trigger_id "Payment UUID"
+        platform_ledger_entry_type entry_type "FeeIncome|FeeReversal"
+        numeric_19_2 amount "FeeIncome > 0 | FeeReversal < 0"
+        varchar_128 reference_code "NOT NULL"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    %% 2. Biller Catalog, Fees & Integration Modules
+    billers {
+        uuid biller_id PK
+        varchar_128 name UK "NOT NULL"
+        biller_category category "Electricity|Water|Mobile|Internet"
+        boolean is_active "DEFAULT true"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    biller_codes {
+        uuid biller_id PK,FK "RESTRICT"
+        varchar_32 code UK "Machine code e.g. ELECTROCO"
+    }
+
+    biller_services {
+        uuid service_id PK
+        uuid biller_id FK "RESTRICT, UK(biller_id, service_name)"
+        varchar_128 service_name "NOT NULL"
+        jsonb required_fields_schema "NOT NULL"
+        boolean is_active "DEFAULT true"
+    }
+
+    biller_service_limits {
+        uuid service_id PK,FK "RESTRICT"
+        numeric_12_2 min_amount "CHECK >= 5.00"
+        numeric_12_2 max_amount "CHECK <= 10000.00"
+        boolean supports_live_inquiry "DEFAULT false"
+    }
+
+    biller_adapters {
+        uuid adapter_id PK
+        uuid biller_id FK,UK "CASCADE"
+        biller_adapter_type adapter_type "REST_JSON|SOAP_XML|ASYNC_REST|BATCH_CSV"
+        text endpoint_url "NOT NULL"
+        boolean is_active "DEFAULT true"
+        timestamptz updated_at "DEFAULT now()"
+    }
+
+    biller_fee_rules {
+        uuid rule_id PK
+        uuid biller_id FK,UK "RESTRICT"
+        varchar_16 strategy_type "FIXED|PERCENTAGE|TIERED"
+        jsonb config "NOT NULL"
+        timestamptz updated_at "DEFAULT now()"
+    }
+
+    promotions {
+        uuid promotion_id PK
+        uuid biller_id FK "RESTRICT"
+        varchar_255 name "NOT NULL"
+        timestamptz start_at "NOT NULL"
+        timestamptz end_at "CHECK end_at > start_at"
+        boolean is_active "DEFAULT true"
+    }
+
+    %% 3. Payment Processing Module
+    payments {
+        uuid payment_id PK
+        varchar_255 idempotency_key UK "NOT NULL"
+        varchar_64 payment_reference UK "NOT NULL"
+        uuid customer_id FK "RESTRICT"
+        uuid agent_id FK "NULLABLE, RESTRICT"
+        uuid service_id FK "RESTRICT"
+        varchar_255 customer_identifier "NOT NULL"
+        numeric_19_2 bill_amount "CHECK > 0"
+        numeric_19_2 service_fee "CHECK >= 0"
+        numeric_19_2 total_amount "CHECK > 0"
+        numeric_19_2 agent_commission "CHECK >= 0"
+        payment_status status "Initiated|FundsHeld|SentToBiller|Completed|Failed|Unknown|Refunded|Rejected"
+        text failure_reason "NULLABLE"
+        integer retry_count "DEFAULT 0"
+        timestamptz next_retry_at "NULLABLE"
+        integer version "DEFAULT 1"
+        timestamptz created_at "DEFAULT now()"
+        timestamptz updated_at "DEFAULT now()"
+    }
+
+    payment_attempts {
+        uuid attempt_id PK
+        uuid payment_id FK "CASCADE, UK(payment_id, attempt_number)"
+        integer attempt_number "NOT NULL"
+        varchar_128 request_payload_hash "NOT NULL"
+        varchar_255 biller_transaction_id "NULLABLE"
+        payment_attempt_outcome outcome "Accepted|Confirmed|Refused|Timeout"
+        varchar_128 error_code "NULLABLE"
+        timestamptz attempted_at "DEFAULT now()"
+    }
+
+    refund_requests {
+        uuid refund_request_id PK
+        uuid payment_id FK,UK "RESTRICT"
+        uuid requested_by_user_id FK "RESTRICT"
+        uuid reviewed_by_support_id FK "NULLABLE, RESTRICT"
+        text reason "NOT NULL"
+        refund_request_status status "Pending|Approved|Rejected"
+        timestamptz created_at "DEFAULT now()"
+        timestamptz resolved_at "NULLABLE"
+    }
+
+    %% 4. Notifications Module
+    notifications {
+        uuid notification_id PK
+        uuid user_id FK "RESTRICT"
+        uuid payment_id FK "NULLABLE, SET NULL"
+        varchar_128 payment_reference "UK(payment_reference, channel, outcome)"
+        notification_outcome outcome "Completed|Failed"
+        notification_channel channel "SMS|Email|Push"
+        varchar_255 recipient_address "NOT NULL"
+        text message_body "NOT NULL"
+        notification_status status "Pending|Delivered|Undelivered"
+        integer retry_count "CHECK 0..3"
+        text last_error "NULLABLE"
+        timestamptz next_retry_at "NULLABLE"
+        timestamptz delivered_at "NULLABLE"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    %% 5. Reconciliation Module
+    settlement_files {
+        uuid file_id PK
+        uuid biller_id FK "RESTRICT, UK(biller_id, settlement_date)"
+        date settlement_date "Africa/Cairo YYYY-MM-DD"
+        varchar_255 file_name "NOT NULL"
+        settlement_file_status status "Uploaded|Reconciled|Missing|Rejected"
+        text error_message "NULLABLE"
+        timestamptz processed_at "NULLABLE"
+    }
+
+    reconciliation_items {
+        uuid recon_item_id PK
+        uuid file_id FK "CASCADE"
+        uuid payment_id FK,UK "NULLABLE, RESTRICT"
+        varchar_64 payment_reference "NULLABLE"
+        varchar_255 biller_reference "NOT NULL"
+        numeric_19_2 biller_amount "NULLABLE"
+        numeric_19_2 paylink_amount "NULLABLE"
+        varchar_32 paylink_status "NULLABLE"
+        varchar_32 biller_status "NULLABLE"
+        discrepancy_type discrepancy_type "Matched|MissingInPayLink|MissingInBiller|StatusMismatch|AmountMismatch|DuplicateInFile"
+        varchar_64 category "NULLABLE"
+        text description "NULLABLE"
+        boolean is_resolved "DEFAULT false"
+    }
+
+    %% 6. Audit Module
+    audit_logs {
+        uuid audit_id PK "APPEND-ONLY TRIGGER"
+        uuid actor_id FK "NULLABLE, SET NULL"
+        varchar_50 actor_role "Customer|Agent|Support|Admin|System"
+        varchar_100 action_type "NOT NULL"
+        varchar_100 target_entity "NOT NULL"
+        uuid target_id "NULLABLE"
+        text reason "NULLABLE"
+        jsonb old_value "REDACTED, NULLABLE"
+        jsonb new_value "REDACTED, NULLABLE"
+        timestamptz created_at "DEFAULT now()"
+    }
+
+    %% =========================================================================
+    %% Foreign Key Relationships
+    %% =========================================================================
+    users ||--|| wallets : "owns"
+    wallets ||--o{ ledger_entries : "records"
+    wallets ||--o{ wallet_topups : "funded_by"
+    platform_accounts ||--o{ platform_ledger_entries : "records"
+
+    billers ||--o| biller_codes : "identified_by"
+    billers ||--o{ biller_services : "offers"
+    biller_services ||--o| biller_service_limits : "constrained_by"
+    billers ||--o| biller_adapters : "integrated_via"
+    billers ||--o| biller_fee_rules : "priced_by"
+    billers ||--o{ promotions : "runs"
+
+    users ||--o{ payments : "initiates_as_customer"
+    users ||--o{ payments : "assists_as_agent"
+    biller_services ||--o{ payments : "billed_for"
+    payments ||--o{ payment_attempts : "dispatched_in"
+    payments ||--o| refund_requests : "disputed_by"
+    users ||--o{ refund_requests : "requests"
+    users ||--o{ refund_requests : "reviews_as_support"
+
+    users ||--o{ notifications : "receives"
+    payments ||--o{ notifications : "triggers"
+
+    billers ||--o{ settlement_files : "submits"
+    settlement_files ||--o{ reconciliation_items : "contains"
+    payments ||--o| reconciliation_items : "reconciled_by"
+
+    users ||--o{ audit_logs : "performs"

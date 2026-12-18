@@ -1,0 +1,857 @@
+classDiagram
+direction TB
+
+%% ============================================================================
+%% PayLink Backend — NestJS 12 Modular Architecture Class Diagram (100% Mirror)
+%% ============================================================================
+
+namespace Core {
+  class AppModule {
+    <<Module>>
+  }
+
+  class DatabaseModule {
+    <<Module>>
+  }
+
+  class AppController {
+    <<Controller>>
+    -appService: AppService
+    -db: DrizzleDb
+    +getHello() string
+    +getHealth() Promise~HealthCheckResponse~
+  }
+
+  class AppService {
+    <<Injectable>>
+    +getHello() string
+  }
+}
+
+namespace Auth {
+  class AuthModule {
+    <<Module>>
+  }
+
+  class AuthController {
+    <<Controller>>
+    -authService: AuthService
+    +login(dto: LoginDto) Promise~LoginResponseDto~
+    +getProfile(user: AuthenticatedUser) Promise~SanitizedUserDto~
+  }
+
+  class AuthService {
+    <<Injectable>>
+    -userRepository: UserRepository
+    -jwtSigner: JwtSigner
+    +login(dto: LoginDto) Promise~LoginResponseDto~
+    +getProfile(userId: string) Promise~SanitizedUserDto~
+  }
+
+  class JwtAuthProvider {
+    <<Injectable>>
+    -userRepository: UserRepository
+    +validate(payload: JwtPayload) Promise~AuthenticatedUser~
+  }
+
+  class RolePolicy {
+    <<Policy>>
+    +authenticated(user: AuthenticatedUser) boolean
+    +customer(user: AuthenticatedUser) boolean
+    +agent(user: AuthenticatedUser) boolean
+    +support(user: AuthenticatedUser) boolean
+    +admin(user: AuthenticatedUser) boolean
+    +customerOrAgent(user: AuthenticatedUser) boolean
+    +supportOrAdmin(user: AuthenticatedUser) boolean
+  }
+}
+
+namespace AccountsWallet {
+  class AccountsWalletModule {
+    <<Module>>
+  }
+
+  class UsersController {
+    <<Controller>>
+    -usersService: UsersService
+    +register(dto: RegisterUserDto) Promise~UserResponseDto~
+    +upgradeVerification(actor: AuthenticatedUser, id: string, dto: ReasonDto) Promise~UserResponseDto~
+    +blockUser(actor: AuthenticatedUser, id: string, dto: ReasonDto) Promise~UserResponseDto~
+    +unblockUser(actor: AuthenticatedUser, id: string, dto: ReasonDto) Promise~UserResponseDto~
+  }
+
+  class WalletsController {
+    <<Controller>>
+    -walletsService: WalletsService
+    +getBalance(actor: AuthenticatedUser) Promise~WalletBalanceDto~
+    +getTransactions(actor: AuthenticatedUser, query: TransactionsQueryDto) Promise~PaginatedTransactionsDto~
+    +topUpByCard(actor: AuthenticatedUser, dto: CardTopUpDto) Promise~TopUpResponseDto~
+    +topUpByAgentCash(actor: AuthenticatedUser, dto: AgentCashTopUpDto) Promise~TopUpResponseDto~
+  }
+
+  class UsersService {
+    <<Injectable>>
+    -userRepository: UserRepository
+    -walletRepository: WalletRepository
+    -auditService: AuditService
+    +register(dto: RegisterUserDto) Promise~UserResponseDto~
+    +upgradeToVerified(actor: AuthenticatedUser, userId: string, reason: string) Promise~UserResponseDto~
+    +blockAccount(actor: AuthenticatedUser, userId: string, reason: string) Promise~UserResponseDto~
+    +unblockAccount(actor: AuthenticatedUser, userId: string, reason: string) Promise~UserResponseDto~
+  }
+
+  class WalletsService {
+    <<Injectable>>
+    -walletRepository: WalletRepository
+    -ledgerEntryRepository: LedgerEntryRepository
+    -walletTopUpRepository: WalletTopUpRepository
+    -platformLedgerRepository: PlatformLedgerRepository
+    -cardProcessor: SimulatedCardProcessorService
+    -auditService: AuditService
+    +getBalance(userId: string) Promise~WalletBalanceDto~
+    +getTransactionHistory(userId: string, page: number, limit: number) Promise~PaginatedTransactionsDto~
+    +topUpByCard(userId: string, dto: CardTopUpDto) Promise~TopUpResponseDto~
+    +topUpByAgentCash(agentId: string, dto: AgentCashTopUpDto) Promise~TopUpResponseDto~
+    +placeHold(walletId: string, amount: string, triggerId: string, tx: DrizzleTx) Promise~LedgerEntry~
+    +finalizeCharge(walletId: string, totalAmount: string, feeAmount: string, triggerId: string, tx: DrizzleTx) Promise~void~
+    +releaseHold(walletId: string, amount: string, triggerId: string, tx: DrizzleTx) Promise~LedgerEntry~
+    +creditCommission(walletId: string, amount: string, triggerId: string, tx: DrizzleTx) Promise~LedgerEntry~
+    +refundCompletedPayment(walletId: string, totalAmount: string, feeAmount: string, commission: string, triggerId: string, tx: DrizzleTx) Promise~void~
+  }
+
+  class SimulatedCardProcessorService {
+    <<Injectable>>
+    +authorize(cardNumber: string, amount: string) CardAuthorizationResult
+  }
+
+  class UserRepository {
+    <<Repository>>
+    +findById(userId: string, tx: DbExecutor) Promise~User~
+    +findByEmail(email: string, tx: DbExecutor) Promise~User~
+    +findByPhoneNumber(phone: string, tx: DbExecutor) Promise~User~
+    +save(user: NewUser, tx: DbExecutor) Promise~User~
+    +updateBlockStatus(userId: string, isBlocked: boolean, blockedUntil: Date, tx: DbExecutor) Promise~User~
+  }
+
+  class WalletRepository {
+    <<Repository>>
+    +findByUserId(userId: string, tx: DbExecutor) Promise~Wallet~
+    +findForUpdate(walletId: string, tx: DrizzleTx) Promise~Wallet~
+    +save(wallet: NewWallet, tx: DbExecutor) Promise~Wallet~
+  }
+
+  class LedgerEntryRepository {
+    <<Repository>>
+    +append(entry: NewLedgerEntry, tx: DbExecutor) Promise~LedgerEntry~
+    +findByWalletId(walletId: string, limit: number, offset: number, tx: DbExecutor) Promise~LedgerEntry[]~
+    +computeBalances(walletId: string, tx: DbExecutor) Promise~ComputedBalances~
+  }
+
+  class WalletTopUpRepository {
+    <<Repository>>
+    +save(topup: NewWalletTopUp, tx: DbExecutor) Promise~WalletTopUp~
+    +findByWalletId(walletId: string, tx: DbExecutor) Promise~WalletTopUp[]~
+  }
+
+  class PlatformLedgerRepository {
+    <<Repository>>
+    +findAccountByCode(code: PlatformAccountCode, tx: DbExecutor) Promise~PlatformAccount~
+    +append(entry: NewPlatformLedgerEntry, tx: DbExecutor) Promise~PlatformLedgerEntry~
+  }
+}
+
+namespace BillerCatalog {
+  class BillerCatalogModule {
+    <<Module>>
+  }
+
+  class BillersController {
+    <<Controller>>
+    -billerCatalogService: BillerCatalogService
+    +getActiveCatalog() Promise~CatalogBillerDto[]~
+    +getAllBillers() Promise~CatalogBillerDto[]~
+    +createBiller(actor: AuthenticatedUser, dto: CreateBillerDto) Promise~Biller~
+    +updateBiller(actor: AuthenticatedUser, billerId: string, dto: UpdateBillerDto) Promise~Biller~
+    +disableBiller(actor: AuthenticatedUser, billerId: string, dto: ReasonDto) Promise~Biller~
+    +enableBiller(actor: AuthenticatedUser, billerId: string, dto: ReasonDto) Promise~Biller~
+    +createService(actor: AuthenticatedUser, billerId: string, dto: CreateServiceDto) Promise~BillerService~
+    +updateService(actor: AuthenticatedUser, serviceId: string, dto: UpdateServiceDto) Promise~BillerService~
+    +disableService(actor: AuthenticatedUser, serviceId: string, dto: ReasonDto) Promise~BillerService~
+    +enableService(actor: AuthenticatedUser, serviceId: string, dto: ReasonDto) Promise~BillerService~
+  }
+
+  class BillerCatalogService {
+    <<Injectable>>
+    -billerRepository: BillerRepository
+    -billerServiceRepository: BillerServiceRepository
+    -catalogMetaRepository: CatalogMetaRepository
+    -auditService: AuditService
+    +getActiveBillers() Promise~CatalogBillerDto[]~
+    +getAllBillers() Promise~CatalogBillerDto[]~
+    +addBiller(actor: AuthenticatedUser, dto: CreateBillerDto) Promise~Biller~
+    +disableBiller(actor: AuthenticatedUser, billerId: string, reason: string) Promise~Biller~
+    +enableBiller(actor: AuthenticatedUser, billerId: string, reason: string) Promise~Biller~
+    +addService(actor: AuthenticatedUser, billerId: string, dto: CreateServiceDto) Promise~BillerService~
+  }
+
+  class BillerRepository {
+    <<Repository>>
+    +findActiveWithServices(tx: DbExecutor) Promise~BillerWithServices[]~
+    +findAllWithServices(tx: DbExecutor) Promise~BillerWithServices[]~
+    +findById(billerId: string, tx: DbExecutor) Promise~Biller~
+    +findByName(name: string, tx: DbExecutor) Promise~Biller~
+    +save(biller: NewBiller, tx: DbExecutor) Promise~Biller~
+  }
+
+  class BillerServiceRepository {
+    <<Repository>>
+    +findById(serviceId: string, tx: DbExecutor) Promise~BillerService~
+    +findByBillerId(billerId: string, tx: DbExecutor) Promise~BillerService[]~
+    +save(service: NewBillerService, tx: DbExecutor) Promise~BillerService~
+  }
+
+  class CatalogMetaRepository {
+    <<Repository>>
+    +findCodes(billerIds: string[], tx: DbExecutor) Promise~Map~
+    +findBillerIdByCode(code: string, tx: DbExecutor) Promise~string~
+    +findLimits(serviceIds: string[], tx: DbExecutor) Promise~Map~
+    +saveCode(billerId: string, code: string, tx: DbExecutor) Promise~void~
+    +saveLimits(serviceId: string, limits: ServiceLimits, tx: DbExecutor) Promise~void~
+  }
+}
+
+namespace FeesCommissions {
+  class FeesCommissionsModule {
+    <<Module>>
+  }
+
+  class FeesController {
+    <<Controller>>
+    -feesService: FeesService
+    +getFeeRule(billerId: string) Promise~BillerFeeRule~
+    +upsertFeeRule(actor: AuthenticatedUser, billerId: string, dto: UpsertFeeRuleDto) Promise~BillerFeeRule~
+    +createPromotion(actor: AuthenticatedUser, billerId: string, dto: CreatePromotionDto) Promise~Promotion~
+    +updatePromotion(actor: AuthenticatedUser, promotionId: string, dto: UpdatePromotionDto) Promise~Promotion~
+  }
+
+  class FeesService {
+    <<Injectable>>
+    -feeRuleRepository: FeeRuleRepository
+    -promotionRepository: PromotionRepository
+    -auditService: AuditService
+    +calculateFee(billerId: string, billAmount: string, at: Date) Promise~FeeCalculationResult~
+    +calculateAgentCommission(serviceFee: string) string
+    +upsertFeeRule(actor: AuthenticatedUser, billerId: string, dto: UpsertFeeRuleDto) Promise~BillerFeeRule~
+    +createPromotion(actor: AuthenticatedUser, billerId: string, dto: CreatePromotionDto) Promise~Promotion~
+  }
+
+  class IFeeStrategy {
+    <<interface>>
+    +calculate(billAmount: string) string
+  }
+
+  class FixedFeeStrategy {
+    -fixedFee: string
+    +calculate(billAmount: string) string
+  }
+
+  class PercentageFeeStrategy {
+    -percent: string
+    -minFee: string
+    +calculate(billAmount: string) string
+  }
+
+  class TieredFeeStrategy {
+    -tiers: FeeTier[]
+    +calculate(billAmount: string) string
+  }
+
+  class FeeRuleRepository {
+    <<Repository>>
+    +findByBillerId(billerId: string, tx: DbExecutor) Promise~BillerFeeRule~
+    +save(rule: NewBillerFeeRule, tx: DbExecutor) Promise~BillerFeeRule~
+  }
+
+  class PromotionRepository {
+    <<Repository>>
+    +findActiveForBiller(billerId: string, at: Date, tx: DbExecutor) Promise~Promotion~
+    +save(promo: NewPromotion, tx: DbExecutor) Promise~Promotion~
+  }
+}
+
+namespace FraudChecks {
+  class FraudChecksModule {
+    <<Module>>
+  }
+
+  class FraudChecksService {
+    <<Injectable>>
+    -chainHead: IFraudRuleHandler
+    +validatePayment(context: FraudCheckContext) Promise~FraudValidationResult~
+  }
+
+  class FraudConfigService {
+    <<Injectable>>
+    +getSinglePaymentBounds() FraudCheckServiceBounds
+    +getDailyLimit(role: UserRole, level: VerificationLevel) string
+    +getVelocityPolicy() VelocityPolicy
+  }
+
+  class IFraudRuleHandler {
+    <<interface>>
+    +setNext(next: IFraudRuleHandler) IFraudRuleHandler
+    +check(context: FraudCheckContext) Promise~FraudValidationResult~
+  }
+
+  class BaseFraudRuleHandler {
+    <<abstract>>
+    -nextHandler: IFraudRuleHandler
+    +setNext(next: IFraudRuleHandler) IFraudRuleHandler
+    +check(context: FraudCheckContext) Promise~FraudValidationResult~
+    #evaluate(context: FraudCheckContext)* Promise~FraudValidationResult~
+  }
+
+  class BlockedAccountRule {
+    <<Injectable>>
+    #evaluate(context: FraudCheckContext) Promise~FraudValidationResult~
+  }
+
+  class VelocityRule {
+    <<Injectable>>
+    -paymentRepository: PaymentRepository
+    -userRepository: UserRepository
+    -auditService: AuditService
+    #evaluate(context: FraudCheckContext) Promise~FraudValidationResult~
+  }
+
+  class SingleLimitRule {
+    <<Injectable>>
+    -fraudConfigService: FraudConfigService
+    #evaluate(context: FraudCheckContext) Promise~FraudValidationResult~
+  }
+
+  class DailyLimitRule {
+    <<Injectable>>
+    -paymentRepository: PaymentRepository
+    -fraudConfigService: FraudConfigService
+    #evaluate(context: FraudCheckContext) Promise~FraudValidationResult~
+  }
+}
+
+namespace BillerIntegration {
+  class BillerIntegrationModule {
+    <<Module>>
+  }
+
+  class BillerCallbacksController {
+    <<Controller>>
+    -billerCallbacksService: BillerCallbacksService
+    +handleTopUpNetCallback(req: TopUpNetCallbackHttpRequest, dto: TopUpNetCallbackDto) Promise~TopUpNetCallbackAckDto~
+  }
+
+  class TopUpNetHmacGuard {
+    <<Guard>>
+    +canActivate(context: ExecutionContext) Promise~boolean~
+  }
+
+  class BillerCallbacksService {
+    <<Injectable>>
+    -paymentRepository: PaymentRepository
+    -paymentAttemptRepository: PaymentAttemptRepository
+    -paymentFinalizationPort: IPaymentFinalizationPort
+    -auditService: IAppendOnlyAuditService
+    +processTopUpNetCallback(dto: TopUpNetCallbackDto, rawBody: string) Promise~TopUpNetCallbackAckDto~
+  }
+
+  class BillerAdapterFactory {
+    <<Injectable>>
+    -adapterRepository: BillerAdapterRepository
+    -httpClientRegistry: BillerHttpClientRegistry
+    +registerCreator(adapterType: BillerAdapterType, creator: BillerAdapterCreator) void
+    +registerBillerCodeCreator(billerCode: string, creator: BillerAdapterCreator) void
+    +resolve(billerId: string, tx: DbExecutor) Promise~IBillerAdapter~
+  }
+
+  class BillerHttpClientRegistry {
+    <<Injectable>>
+    +getClient(billerId: string, endpointUrl: string, options: BillerHttpClientOptions) BillerHttpClient
+  }
+
+  class IBillerAdapter {
+    <<interface>>
+    +billerId: string
+    +adapterType: BillerAdapterType
+    +inquire(input: BillerInquiryInput) Promise~BillerInquiryResult~
+    +pay(input: BillerPaymentInput) Promise~BillerPaymentResult~
+    +requery(paymentReference: string) Promise~BillerRequeryResult~
+  }
+
+  class BaseLiveBillerAdapter {
+    <<abstract>>
+    #httpClient: BillerHttpClient
+  }
+
+  class ElectroCoAdapter {
+    +inquire(input: BillerInquiryInput) Promise~BillerInquiryResult~
+    +pay(input: BillerPaymentInput) Promise~BillerPaymentResult~
+    +requery(paymentReference: string) Promise~BillerRequeryResult~
+  }
+
+  class AquaCoAdapter {
+    +inquire(input: BillerInquiryInput) Promise~BillerInquiryResult~
+    +pay(input: BillerPaymentInput) Promise~BillerPaymentResult~
+    +requery(paymentReference: string) Promise~BillerRequeryResult~
+  }
+
+  class TopUpNetAdapter {
+    +inquire(input: BillerInquiryInput) Promise~BillerInquiryResult~
+    +pay(input: BillerPaymentInput) Promise~BillerPaymentResult~
+    +requery(paymentReference: string) Promise~BillerRequeryResult~
+  }
+
+  class NetCoAdapter {
+    +inquire(input: BillerInquiryInput) Promise~BillerInquiryResult~
+    +pay(input: BillerPaymentInput) Promise~BillerPaymentResult~
+    +requery(paymentReference: string) Promise~BillerRequeryResult~
+  }
+
+  class ICommand {
+    <<interface>>
+    +execute(input: string) Promise~RequeryPaymentExecutionResult~
+  }
+
+  class RequeryPaymentCommand {
+    <<Injectable>>
+    -paymentRepository: PaymentRepository
+    -paymentAttemptRepository: PaymentAttemptRepository
+    -billerAdapterFactory: BillerAdapterFactory
+    -paymentFinalizationPort: IPaymentFinalizationPort
+    +execute(paymentId: string, options: RequeryPaymentExecuteOptions) Promise~RequeryPaymentExecutionResult~
+    +processDueRetries() Promise~void~
+  }
+
+  class IPaymentFinalizationPort {
+    <<interface>>
+    +finalizeConfirmedPayment(input: FinalizeConfirmedPaymentInput) Promise~PaymentFinalizationOutcome~
+    +finalizeFailedPayment(input: FinalizeFailedPaymentInput) Promise~PaymentFinalizationOutcome~
+  }
+
+  class BillerAdapterRepository {
+    <<Repository>>
+    +findByBillerId(billerId: string, tx: DbExecutor) Promise~BillerAdapter~
+    +findByBillerIdWithCode(billerId: string, tx: DbExecutor) Promise~BillerAdapterRecordWithCode~
+    +save(adapter: NewBillerAdapter, tx: DbExecutor) Promise~BillerAdapter~
+  }
+}
+
+namespace PaymentProcessing {
+  class PaymentProcessingModule {
+    <<Module>>
+  }
+
+  class PaymentsController {
+    <<Controller>>
+    -paymentsService: PaymentsService
+    -refundRequestsService: RefundRequestsService
+    +submitPayment(actor: AuthenticatedUser, dto: CreatePaymentDto) Promise~PaymentSubmissionResponseDto~
+    +inquireBill(actor: AuthenticatedUser, dto: BillInquiryDto) Promise~BillInquiryPreviewDto~
+    +submitRefundRequest(actor: AuthenticatedUser, paymentId: string, dto: CreateRefundRequestDto) Promise~RefundRequestResponseDto~
+  }
+
+  class SupportPaymentsController {
+    <<Controller>>
+    -supportPaymentsService: SupportPaymentsService
+    +lookupPaymentByReference(actor: AuthenticatedUser, reference: string) Promise~SupportPaymentLookupResponseDto~
+  }
+
+  class SupportRefundRequestsController {
+    <<Controller>>
+    -refundRequestsService: RefundRequestsService
+    +reviewRefundRequest(actor: AuthenticatedUser, id: string, dto: ReviewRefundRequestDto) Promise~RefundRequestResponseDto~
+  }
+
+  class AdminReportsController {
+    <<Controller>>
+    -adminReportsService: AdminReportsService
+    +getDailyTotals(actor: AuthenticatedUser, query: DailyTotalsQueryDto) Promise~AdminDailyTotalsResponseDto~
+  }
+
+  class PaymentsService {
+    <<Injectable>>
+    -paymentIdempotencyService: PaymentIdempotencyService
+    -paymentPreparationService: PaymentPreparationService
+    -paymentExecutionService: PaymentExecutionService
+    -paymentStateMachine: PaymentStateMachine
+    -walletsService: WalletsService
+    -paymentEventPublisher: PaymentEventPublisher
+    +inquire(actor: AuthenticatedUser, dto: BillInquiryDto) Promise~BillInquiryPreviewDto~
+    +pay(actor: AuthenticatedUser, dto: CreatePaymentDto) Promise~PaymentSubmissionResponseDto~
+    +handleCallback(paymentId: string, outcome: string, metadata: CallbackMetadata) Promise~OutcomeResult~
+    +handleFailedOutcome(paymentId: string, reason: string, tx: DrizzleTx) Promise~OutcomeResult~
+    +finalizeConfirmedPayment(input: FinalizeConfirmedPaymentInput) Promise~PaymentFinalizationOutcome~
+    +finalizeFailedPayment(input: FinalizeFailedPaymentInput) Promise~PaymentFinalizationOutcome~
+  }
+
+  class PaymentIdempotencyService {
+    <<Injectable>>
+    +checkExisting(actorId: string, key: string, hash: string) Promise~Payment~
+  }
+
+  class PaymentPreparationService {
+    <<Injectable>>
+    -fraudChecksService: FraudChecksService
+    -feesService: FeesService
+    -walletsService: WalletsService
+    +prepareAndHold(actor: AuthenticatedUser, dto: CreatePaymentDto) Promise~PreparedPayment~
+  }
+
+  class PaymentExecutionService {
+    <<Injectable>>
+    -billerAdapterFactory: BillerAdapterFactory
+    -paymentAttemptRepository: PaymentAttemptRepository
+    +dispatch(payment: Payment, billerId: string) Promise~ExecutionOutcome~
+  }
+
+  class SupportPaymentsService {
+    <<Injectable>>
+    +lookupByReference(actor: AuthenticatedUser, reference: string) Promise~SupportPaymentLookupResponseDto~
+  }
+
+  class RefundRequestsService {
+    <<Injectable>>
+    -refundRequestRepository: RefundRequestRepository
+    -paymentStateMachine: PaymentStateMachine
+    -walletsService: WalletsService
+    -auditService: AuditService
+    +submitRefundRequest(actor: AuthenticatedUser, paymentId: string, dto: CreateRefundRequestDto) Promise~RefundRequestResponseDto~
+    +reviewRefundRequest(actor: AuthenticatedUser, requestId: string, dto: ReviewRefundRequestDto) Promise~RefundRequestResponseDto~
+  }
+
+  class AdminReportsService {
+    <<Injectable>>
+    +getDailyTotals(actor: AuthenticatedUser, date: string) Promise~AdminDailyTotalsResponseDto~
+  }
+
+  class PaymentStateMachine {
+    <<Injectable>>
+    +canTransition(fromStatus: PaymentStatus, toStatus: PaymentStatus) boolean
+    +isTerminalStatus(status: PaymentStatus) boolean
+    +assertTransition(fromStatus: PaymentStatus, toStatus: PaymentStatus) void
+    +transition(payment: Payment, toStatus: PaymentStatus) Payment
+    +transitionSupportApprovedRefund(payment: Payment, ctx: SupportRefundApprovalTransitionContext) Payment
+  }
+
+  class ReconciliationEventsListener {
+    <<Injectable>>
+    -paymentRepository: PaymentRepository
+    -paymentsService: PaymentsService
+    +handlePaymentConfirmed(event: ReconciliationPaymentConfirmedEvent) Promise~void~
+    +handlePaymentMissing(event: ReconciliationPaymentMissingEvent) Promise~void~
+  }
+
+  class PaymentEventPublisher {
+    <<interface>>
+    +publishCompleted(event: PaymentCompletedEvent) void
+    +publishFailed(event: PaymentFailedEvent) void
+  }
+
+  class KafkaPaymentEventPublisher {
+    <<Injectable>>
+    +publishCompleted(event: PaymentCompletedEvent) void
+    +publishFailed(event: PaymentFailedEvent) void
+  }
+
+  class PaymentRepository {
+    <<Repository>>
+    +findById(paymentId: string, tx: DbExecutor) Promise~Payment~
+    +findForUpdate(paymentId: string, tx: DrizzleTx) Promise~Payment~
+    +findByIdempotencyKey(key: string, tx: DbExecutor) Promise~Payment~
+    +findByReference(reference: string, tx: DbExecutor) Promise~Payment~
+    +findByBillerAndCairoDate(billerId: string, cairoDate: string, tx: DbExecutor) Promise~Payment[]~
+    +sumDailyAmount(customerId: string, cairoDate: string, tx: DbExecutor) Promise~string~
+    +countRecentAttempts(customerId: string, since: Date, tx: DbExecutor) Promise~number~
+    +findDueRetries(now: Date, tx: DbExecutor) Promise~Payment[]~
+    +save(payment: NewPayment, tx: DbExecutor) Promise~Payment~
+    +updateWithVersion(paymentId: string, expectedVersion: number, patch: PartialPayment, tx: DbExecutor) Promise~Payment~
+  }
+
+  class PaymentAttemptRepository {
+    <<Repository>>
+    +save(attempt: NewPaymentAttempt, tx: DbExecutor) Promise~PaymentAttempt~
+    +findByPaymentId(paymentId: string, tx: DbExecutor) Promise~PaymentAttempt[]~
+  }
+
+  class RefundRequestRepository {
+    <<Repository>>
+    +findById(id: string, tx: DbExecutor) Promise~RefundRequest~
+    +findByPaymentId(paymentId: string, tx: DbExecutor) Promise~RefundRequest~
+    +save(req: NewRefundRequest, tx: DbExecutor) Promise~RefundRequest~
+  }
+}
+
+namespace Notifications {
+  class NotificationsModule {
+    <<Module>>
+  }
+
+  class PaymentEventsListener {
+    <<Controller>>
+    -notificationsService: NotificationsService
+    +handlePaymentCompleted(event: PaymentCompletedNotificationEvent) Promise~void~
+    +handlePaymentFailed(event: PaymentFailedNotificationEvent) Promise~void~
+  }
+
+  class NotificationsService {
+    <<Injectable>>
+    -notificationRepository: NotificationRepository
+    -smsProvider: NotificationProvider
+    -pushProvider: NotificationProvider
+    +handlePaymentCompleted(event: PaymentCompletedNotificationEvent) Promise~void~
+    +handlePaymentFailed(event: PaymentFailedNotificationEvent) Promise~void~
+    +retryPendingNotifications(now: Date) Promise~void~
+  }
+
+  class NotificationsRetryCron {
+    <<Injectable>>
+    -notificationsService: NotificationsService
+    +handleRetries() Promise~void~
+  }
+
+  class NotificationProvider {
+    <<interface>>
+    +send(message: ProviderMessage) Promise~ProviderResult~
+  }
+
+  class LogSmsProvider {
+    <<Injectable>>
+    +send(message: ProviderMessage) Promise~ProviderResult~
+  }
+
+  class LogPushProvider {
+    <<Injectable>>
+    +send(message: ProviderMessage) Promise~ProviderResult~
+  }
+
+  class NotificationRepository {
+    <<Repository>>
+    +createIdempotent(record: NewNotification, tx: DbExecutor) Promise~Notification~
+    +findPendingRetries(maxRetries: number, now: Date, tx: DbExecutor) Promise~Notification[]~
+    +markDelivered(id: string, deliveredAt: Date, tx: DbExecutor) Promise~void~
+    +markRetryScheduled(id: string, retryCount: number, nextRetryAt: Date, lastError: string, tx: DbExecutor) Promise~void~
+    +markUndelivered(id: string, retryCount: number, lastError: string, tx: DbExecutor) Promise~void~
+  }
+}
+
+namespace Reconciliation {
+  class ReconciliationModule {
+    <<Module>>
+  }
+
+  class ReconciliationController {
+    <<Controller>>
+    -reconciliationService: ReconciliationService
+    +uploadSettlementFile(actor: AuthenticatedUser, dto: RunReconciliationDto) Promise~ReconciliationFileReportDto~
+    +getDailyReport(actor: AuthenticatedUser, date: string) Promise~DailyReconciliationReportDto~
+    +getDiscrepancies(actor: AuthenticatedUser, fileId: string) Promise~ReconciliationItemReportDto[]~
+  }
+
+  class ReconciliationService {
+    <<Injectable>>
+    -settlementFileRepository: SettlementFileRepository
+    -reconciliationItemRepository: ReconciliationItemRepository
+    -paymentRepository: PaymentRepository
+    -billerRepository: BillerRepository
+    -settlementFileParser: SettlementFileParser
+    -auditService: AuditService
+    -eventEmitter: EventEmitter2
+    -settlementFileProvider: ISettlementFileProvider
+    +processSettlementFile(dto: RunReconciliationDto, actor: AuthenticatedUser) Promise~ReconciliationFileReportDto~
+    +runNightlyReconciliation(settlementDate: string) Promise~DailyReconciliationReportDto~
+    +getReportByDate(settlementDate: string, actor: AuthenticatedUser) Promise~DailyReconciliationReportDto~
+    +getDiscrepancies(fileId: string, actor: AuthenticatedUser) Promise~ReconciliationItemReportDto[]~
+  }
+
+  class NightlyReconciliationJob {
+    <<Injectable>>
+    -reconciliationService: ReconciliationService
+    +handleNightlyReconciliation(settlementDate: string) Promise~DailyReconciliationReportDto~
+  }
+
+  class SettlementFileParser {
+    <<Injectable>>
+    +parse(input: ParseSettlementFileInput) ParsedSettlementFile
+  }
+
+  class ISettlementFileProvider {
+    <<interface>>
+    +getSettlementFile(billerId: string, settlementDate: string) Promise~SettlementFilePayload~
+  }
+
+  class FilesystemSettlementFileProvider {
+    <<Injectable>>
+    +getSettlementFile(billerId: string, settlementDate: string) Promise~SettlementFilePayload~
+  }
+
+  class SettlementFileRepository {
+    <<Repository>>
+    +findByBillerAndDate(billerId: string, settlementDate: string, tx: DbExecutor) Promise~SettlementFile~
+    +findById(fileId: string, tx: DbExecutor) Promise~SettlementFile~
+    +findByDate(settlementDate: string, tx: DbExecutor) Promise~SettlementFile[]~
+    +save(file: NewSettlementFile, tx: DbExecutor) Promise~SettlementFile~
+  }
+
+  class ReconciliationItemRepository {
+    <<Repository>>
+    +saveMany(items: NewReconciliationItem[], tx: DbExecutor) Promise~ReconciliationItem[]~
+    +findByFileId(fileId: string, tx: DbExecutor) Promise~ReconciliationItem[]~
+  }
+}
+
+namespace Audit {
+  class AuditModule {
+    <<Module>>
+  }
+
+  class IAppendOnlyAuditService {
+    <<interface>>
+    +logAction(input: LogActionInput, tx: AuditTransaction) Promise~ImmutableAuditLog~
+  }
+
+  class AuditService {
+    <<Injectable>>
+    -auditLogRepository: AuditLogRepository
+    +logAction(input: LogActionInput, tx: AuditTransaction) Promise~ImmutableAuditLog~
+  }
+
+  class AuditLogRepository {
+    <<Repository>>
+    +append(entry: NewAuditLog, tx: DbExecutor) Promise~AuditLog~
+    +findByTarget(targetEntity: string, targetId: string, tx: DbExecutor) Promise~AuditLog[]~
+  }
+}
+
+%% ============================================================================
+%% Module Composition (AppModule -> Feature Modules)
+%% ============================================================================
+AppModule *-- DatabaseModule
+AppModule *-- AuthModule
+AppModule *-- AccountsWalletModule
+AppModule *-- BillerCatalogModule
+AppModule *-- FeesCommissionsModule
+AppModule *-- FraudChecksModule
+AppModule *-- BillerIntegrationModule
+AppModule *-- PaymentProcessingModule
+AppModule *-- NotificationsModule
+AppModule *-- ReconciliationModule
+AppModule *-- AuditModule
+AppModule *-- AppController
+AppController --> AppService
+
+%% ============================================================================
+%% Design Pattern Realizations & Inheritance
+%% ============================================================================
+%% 1. Strategy Pattern (Fees)
+FixedFeeStrategy ..|> IFeeStrategy
+PercentageFeeStrategy ..|> IFeeStrategy
+TieredFeeStrategy ..|> IFeeStrategy
+FeesService --> IFeeStrategy : selects
+
+%% 2. Chain of Responsibility Pattern (Fraud Checks)
+BaseFraudRuleHandler ..|> IFraudRuleHandler
+BlockedAccountRule --|> BaseFraudRuleHandler
+VelocityRule --|> BaseFraudRuleHandler
+SingleLimitRule --|> BaseFraudRuleHandler
+DailyLimitRule --|> BaseFraudRuleHandler
+FraudChecksService --> IFraudRuleHandler : chains
+
+%% 3. Adapter + Factory Pattern (Biller Integration)
+BaseLiveBillerAdapter ..|> IBillerAdapter
+ElectroCoAdapter --|> BaseLiveBillerAdapter
+AquaCoAdapter --|> BaseLiveBillerAdapter
+TopUpNetAdapter --|> BaseLiveBillerAdapter
+NetCoAdapter ..|> IBillerAdapter
+BillerAdapterFactory --> IBillerAdapter : resolves
+BillerAdapterFactory --> BillerHttpClientRegistry : isolates
+
+%% 4. Command Pattern (Scheduled ReQuery)
+RequeryPaymentCommand ..|> ICommand
+RequeryPaymentCommand --> BillerAdapterFactory
+RequeryPaymentCommand --> IPaymentFinalizationPort
+
+%% 5. State Pattern & Ports
+PaymentsService ..|> IPaymentFinalizationPort
+PaymentsService --> PaymentStateMachine
+RefundRequestsService --> PaymentStateMachine
+KafkaPaymentEventPublisher ..|> PaymentEventPublisher
+LogSmsProvider ..|> NotificationProvider
+LogPushProvider ..|> NotificationProvider
+FilesystemSettlementFileProvider ..|> ISettlementFileProvider
+AuditService ..|> IAppendOnlyAuditService
+
+%% ============================================================================
+%% Key Cross-Module Collaborations & Event Flows
+%% ============================================================================
+AuthController --> AuthService
+AuthService --> UserRepository
+UsersController --> UsersService
+WalletsController --> WalletsService
+UsersService --> UserRepository
+UsersService --> WalletRepository
+UsersService --> AuditService
+WalletsService --> WalletRepository
+WalletsService --> LedgerEntryRepository
+WalletsService --> WalletTopUpRepository
+WalletsService --> PlatformLedgerRepository
+WalletsService --> SimulatedCardProcessorService
+WalletsService --> AuditService
+
+BillersController --> BillerCatalogService
+BillerCatalogService --> BillerRepository
+BillerCatalogService --> BillerServiceRepository
+BillerCatalogService --> CatalogMetaRepository
+BillerCatalogService --> AuditService
+
+FeesController --> FeesService
+FeesService --> FeeRuleRepository
+FeesService --> PromotionRepository
+FeesService --> AuditService
+
+BillerCallbacksController ..> TopUpNetHmacGuard : guardedBy
+BillerCallbacksController --> BillerCallbacksService
+BillerCallbacksService --> IPaymentFinalizationPort
+
+PaymentsController --> PaymentsService
+PaymentsController --> RefundRequestsService
+SupportPaymentsController --> SupportPaymentsService
+SupportRefundRequestsController --> RefundRequestsService
+AdminReportsController --> AdminReportsService
+PaymentsService --> PaymentIdempotencyService
+PaymentsService --> PaymentPreparationService
+PaymentsService --> PaymentExecutionService
+PaymentsService --> WalletsService
+PaymentsService --> PaymentEventPublisher
+PaymentPreparationService --> FraudChecksService
+PaymentPreparationService --> FeesService
+PaymentPreparationService --> WalletsService
+PaymentExecutionService --> BillerAdapterFactory
+PaymentExecutionService --> PaymentAttemptRepository
+
+%% Asynchronous Event & Kafka Decoupling
+KafkaPaymentEventPublisher ..> PaymentEventsListener : "Kafka payment.completed / payment.failed"
+PaymentEventsListener --> NotificationsService
+NotificationsRetryCron --> NotificationsService
+NotificationsService --> NotificationRepository
+NotificationsService --> NotificationProvider
+
+ReconciliationController --> ReconciliationService
+NightlyReconciliationJob --> ReconciliationService
+ReconciliationService --> SettlementFileRepository
+ReconciliationService --> ReconciliationItemRepository
+ReconciliationService --> PaymentRepository
+ReconciliationService --> BillerRepository
+ReconciliationService --> SettlementFileParser
+ReconciliationService --> ISettlementFileProvider
+ReconciliationService --> AuditService
+ReconciliationService ..> ReconciliationEventsListener : "RECONCILIATION_EVENTS"
+ReconciliationEventsListener --> PaymentsService
+AuditService --> AuditLogRepository
