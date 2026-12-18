@@ -14,10 +14,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://paylink:paylink_dev_pass@localhost:5432/paylink_db
       JWT_SECRET: Pxb2V3eB2gyRBwyF1h4+2FExMmFxtDo4mExkZnsR+Xc=
-
-    env:
       NODE_ENV: test
-      JWT_SECRET: 'test-only-secret-key-at-least-32-characters-long'
 
     steps:
       - name: Checkout repository
