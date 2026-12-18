@@ -1,4 +1,10 @@
 import { forwardRef, Module } from '@nestjs/common';
+import { ClientsModule } from '@nestjs/microservices';
+import {
+  PAYMENT_KAFKA_CLIENT,
+  buildKafkaClientOptions,
+  isKafkaEnabled,
+} from '../../common/messaging/kafka.config.js';
 import { AccountsWalletModule } from '../accounts-wallet/accounts-wallet.module.js';
 import { AuditModule } from '../audit/audit.module.js';
 import { BillerCatalogModule } from '../biller-catalog/biller-catalog.module.js';
@@ -6,6 +12,14 @@ import { BillerIntegrationModule } from '../biller-integration/biller-integratio
 import { FeesCommissionsModule } from '../fees-commissions/fees-commissions.module.js';
 import { FraudChecksModule } from '../fraud-checks/fraud-checks.module.js';
 import { PaymentsController } from './controllers/payments.controller.js';
+import {
+  PAYMENT_EVENT_PUBLISHER,
+  type PaymentEventPublisher,
+} from './ports/payment-event-publisher.port.js';
+import {
+  KafkaPaymentEventPublisher,
+  NoopPaymentEventPublisher,
+} from './publishers/kafka-payment-event.publisher.js';
 import { PaymentAttemptRepository } from './repositories/payment-attempt.repository.js';
 import { PaymentRepository } from './repositories/payment.repository.js';
 import { RefundRequestRepository } from './repositories/refund-request.repository.js';
@@ -21,6 +35,12 @@ import { PaymentStateMachine } from './state-machine/payment-state-machine.js';
     AuditModule,
     BillerCatalogModule,
     FeesCommissionsModule,
+    ClientsModule.registerAsync([
+      {
+        name: PAYMENT_KAFKA_CLIENT,
+        useFactory: () => buildKafkaClientOptions(),
+      },
+    ]),
     forwardRef(() => FraudChecksModule),
     forwardRef(() => BillerIntegrationModule),
   ],
@@ -32,6 +52,17 @@ import { PaymentStateMachine } from './state-machine/payment-state-machine.js';
     PaymentStateMachine,
     PaymentIdempotencyService,
     PaymentPreparationService,
+    KafkaPaymentEventPublisher,
+    NoopPaymentEventPublisher,
+    {
+      provide: PAYMENT_EVENT_PUBLISHER,
+      inject: [KafkaPaymentEventPublisher, NoopPaymentEventPublisher],
+      useFactory: (
+        kafkaPublisher: KafkaPaymentEventPublisher,
+        noopPublisher: NoopPaymentEventPublisher,
+      ): PaymentEventPublisher =>
+        isKafkaEnabled() ? kafkaPublisher : noopPublisher,
+    },
     PaymentExecutionService,
     PaymentsService,
   ],
@@ -42,6 +73,7 @@ import { PaymentStateMachine } from './state-machine/payment-state-machine.js';
     PaymentStateMachine,
     PaymentIdempotencyService,
     PaymentPreparationService,
+    PAYMENT_EVENT_PUBLISHER,
     PaymentExecutionService,
     PaymentsService,
   ],

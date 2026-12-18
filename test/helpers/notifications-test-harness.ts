@@ -1,14 +1,18 @@
-import { Global, Module, type DynamicModule } from '@nestjs/common';
-import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter';
+import { Global, Logger, Module, type DynamicModule } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
-import { PAYMENT_UNKNOWN_EVENT } from '../../src/modules/notifications/constants/notifications.constants.js';
 import {
-  PAYMENT_EVENTS,
-  type PaymentCompletedNotificationEvent,
-  type PaymentFailedNotificationEvent,
-  type PaymentUnknownEvent,
+  decodePaymentCompletedWireEvent,
+  decodePaymentFailedWireEvent,
+  encodePaymentCompletedWireEvent,
+  encodePaymentFailedWireEvent,
+} from '../../src/common/messaging/payment-events.wire.js';
+import type {
+  PaymentCompletedNotificationEvent,
+  PaymentFailedNotificationEvent,
+  PaymentUnknownEvent,
 } from '../../src/modules/notifications/contracts/payment-events.contract.js';
 import { NotificationsRetryCron } from '../../src/modules/notifications/cron/notifications-retry.cron.js';
+import { PaymentEventsListener } from '../../src/modules/notifications/listeners/payment-events.listener.js';
 import { NotificationsModule } from '../../src/modules/notifications/notifications.module.js';
 import {
   EMAIL_PROVIDER,
@@ -24,6 +28,7 @@ import {
 } from './notification-test-fixtures.js';
 
 const nativeSetImmediate = globalThis.setImmediate;
+const harnessLogger = new Logger('NotificationsTestHarness');
 
 @Global()
 @Module({})
@@ -67,7 +72,6 @@ export async function createNotificationsTestHarness(
   const emailProvider = options.emailProvider;
 
   const imports = [
-    EventEmitterModule.forRoot(),
     NotificationsModule,
     ...(emailProvider ? [TestEmailProviderModule.register(emailProvider)] : []),
   ];
@@ -83,7 +87,7 @@ export async function createNotificationsTestHarness(
 
   await moduleRef.init();
 
-  const eventEmitter = moduleRef.get(EventEmitter2);
+  const listener = moduleRef.get(PaymentEventsListener);
   const retryCron = moduleRef.get(NotificationsRetryCron);
 
   return {
@@ -93,13 +97,25 @@ export async function createNotificationsTestHarness(
     pushProvider,
     emailProvider,
     emitPaymentCompleted(payload: PaymentCompletedNotificationEvent): void {
-      eventEmitter.emit(PAYMENT_EVENTS.COMPLETED, payload);
+      const wire = encodePaymentCompletedWireEvent(payload);
+      const roundTripped: unknown = JSON.parse(JSON.stringify(wire));
+      const decoded = decodePaymentCompletedWireEvent(roundTripped);
+      nativeSetImmediate(() => {
+        void listener.onPaymentCompleted(decoded);
+      });
     },
     emitPaymentFailed(payload: PaymentFailedNotificationEvent): void {
-      eventEmitter.emit(PAYMENT_EVENTS.FAILED, payload);
+      const wire = encodePaymentFailedWireEvent(payload);
+      const roundTripped: unknown = JSON.parse(JSON.stringify(wire));
+      const decoded = decodePaymentFailedWireEvent(roundTripped);
+      nativeSetImmediate(() => {
+        void listener.onPaymentFailed(decoded);
+      });
     },
     emitUnknown(payload: PaymentUnknownEvent): void {
-      eventEmitter.emit(PAYMENT_UNKNOWN_EVENT, payload);
+      harnessLogger.debug(
+        `Ignored non-terminal payment state "${payload.status}" for ${payload.paymentReference}: no Kafka topic exists`,
+      );
     },
     async triggerRetryCron(): Promise<void> {
       await retryCron.handleRetries();

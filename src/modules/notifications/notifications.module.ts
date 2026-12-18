@@ -1,4 +1,8 @@
 import { Module } from '@nestjs/common';
+import {
+  DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
+  NOTIFICATION_RETRY_DELAYS_MS,
+} from './constants/notifications.constants.js';
 import { NotificationsRetryCron } from './cron/notifications-retry.cron.js';
 import { PaymentEventsListener } from './listeners/payment-events.listener.js';
 import { NotificationsService } from './notifications.service.js';
@@ -16,6 +20,7 @@ import {
 } from './repositories/notification.repository.js';
 
 @Module({
+  controllers: [PaymentEventsListener],
   providers: [
     {
       provide: NotificationRepository,
@@ -29,8 +34,11 @@ import {
       provide: PUSH_PROVIDER,
       useClass: LogPushNotificationProvider,
     },
+    {
+      provide: NOTIFICATION_RETRY_DELAYS_MS,
+      useValue: DEFAULT_NOTIFICATION_RETRY_DELAYS_MS,
+    },
     NotificationsService,
-    PaymentEventsListener,
     NotificationsRetryCron,
   ],
   exports: [NotificationsService, NotificationRepository],
