@@ -1,14 +1,15 @@
-name: PayLink CI
+name: PayLink CI/CD
 
 on:
   push:
     branches: ["**"]
   pull_request:
-    branches: ["master"]
+    branches: ["main", "master"]
+  workflow_dispatch:
 
 jobs:
-  build-lint-test:
-    name: Build, Lint & Test
+  build-lint-test-images:
+    name: Lint, Build, Test, Coverage & Docker Images
     runs-on: ubuntu-latest
 
     steps:
@@ -24,11 +25,89 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Lint
+      - name: Lint (type-aware oxlint)
         run: npm run lint
 
-      - name: Build
-        run: npm run build
+      - name: Build NestJS API & type-check mock billers
+        run: |
+          npm run build
+          npx tsc -p mock-billers/tsconfig.json --noEmit
 
-      - name: Run unit tests
-        run: npm test
+      - name: Run unit & integration tests with V8 coverage
+        run: npm run test:cov
+
+      - name: Upload coverage report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-${{ github.sha }}
+          path: coverage/
+          if-no-files-found: ignore
+
+      - name: Run mandatory Hard Case E2E suite (Hard Cases 1–8)
+        run: npx vitest run --config ./vitest.config.e2e.ts test/hard-cases/
+
+      - name: Build Docker images (API + Mock Billers)
+        run: |
+          docker build -t paylink-app:${{ github.sha }} .
+          docker build -f mock-billers/Dockerfile -t paylink-mock-billers:${{ github.sha }} .
+
+  deploy-local:
+    name: Deploy Full Stack Locally (Self-Hosted Runner)
+    needs: build-lint-test-images
+    # Runs automatically on main/master when repository variable ENABLE_LOCAL_DEPLOY='true'
+    # (or manually via workflow_dispatch) so a team laptop self-hosted runner deploys the stack.
+    if: >-
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') &&
+        vars.ENABLE_LOCAL_DEPLOY == 'true') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Tag previous running image for rollback
+        run: |
+          if docker image inspect paylink-app:latest >/dev/null 2>&1; then
+            docker tag paylink-app:latest paylink-app:previous
+            echo "Tagged paylink-app:previous for rollback."
+          else
+            echo "No prior paylink-app:latest image found (first deployment)."
+          fi
+
+      - name: Build and start full stack via Docker Compose
+        run: |
+          test -f .env || cp .env.example .env
+          docker build -t paylink-app:latest .
+          docker compose up -d --build
+
+      - name: Health check (/health + OpenAPI /api/docs-json)
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:${PORT:-3000}/health | grep -q '"status":"ok"'; then
+              echo "PayLink API is healthy!"
+              curl -fsS http://127.0.0.1:${PORT:-3000}/api/docs-json >/dev/null
+              echo "OpenAPI Swagger JSON verified!"
+              exit 0
+            fi
+            echo "Waiting for PayLink API health check ($i/20)..."
+            sleep 3
+          done
+          echo "Health check failed after 60s."
+          exit 1
+
+      - name: Automatic rollback on failed deploy/health check
+        if: failure()
+        run: |
+          echo "Deployment failed — initiating rollback to paylink-app:previous..."
+          if docker image inspect paylink-app:previous >/dev/null 2>&1; then
+            docker tag paylink-app:previous paylink-app:latest
+            docker compose up -d --no-build app
+            echo "Rollback container started; verifying health..."
+            curl -fsS http://127.0.0.1:${PORT:-3000}/health
+          else
+            echo "No previous image available; inspect container logs via 'docker compose logs app'."
+            exit 1
+          fi
