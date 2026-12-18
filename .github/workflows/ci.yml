@@ -73,6 +73,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Prefer Git Bash over WSL on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if (Test-Path "C:\Program Files\Git\bin\bash.exe") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\Git\bin"
+          } elseif (Test-Path "$env:LOCALAPPDATA\Programs\Git\bin\bash.exe") {
+            Add-Content -Path $env:GITHUB_PATH -Value "$env:LOCALAPPDATA\Programs\Git\bin"
+          } else {
+            Write-Error "Git Bash (bash.exe) not found. Please install Git for Windows."
+            exit 1
+          }
+
       - name: Tag previous running image for rollback
         run: |
           if docker image inspect paylink-app:latest >/dev/null 2>&1; then
